@@ -1,0 +1,36 @@
+// Hartii Labs RandomX miner - one mining session: pool connection + worker miner, glued together.
+import { EventEmitter } from 'node:events';
+import { Miner } from './miner.mjs';
+import { StratumClient } from '../net/stratum.mjs';
+import { parseTarget } from '../net/protocol.mjs';
+
+/** Events: 'log' (string), 'accepted', 'rejected', 'job', 'disconnected'. */
+export class MiningSession extends EventEmitter {
+  constructor({ host, port, login, pass = 'hartii', useTls = false, threads, mode = 'full' }) {
+    super();
+    this.miner = new Miner({ threads, mode });
+    this.client = new StratumClient({ host, port, login, pass, useTls });
+    this.accepted = 0; this.rejected = 0; this.height = 0; this.difficulty = 0; this.curJobId = null;
+    this.miner.on('status', (s) => this.emit('log', s));
+    this.miner.on('error', (e) => this.emit('log', 'worker error: ' + e.message));
+    this.miner.on('share', async (s) => {
+      if (s.jobId !== this.curJobId) { this.emit('log', 'stale share dropped'); return; }
+      this.emit('log', `share found (nonce ${s.nonce}), submitting`);
+      const ok = await this.client.submit(s.jobId, s.nonce, s.result);
+      if (ok) this.accepted++; else this.rejected++;
+    });
+    this.client.on('accepted', (i) => this.emit('accepted', i));
+    this.client.on('rejected', (i) => this.emit('rejected', i));
+    this.client.on('error', (e) => this.emit('log', 'pool error: ' + e.message));
+    this.client.on('disconnected', () => this.emit('disconnected'));
+    this.client.on('job', async (j) => {
+      this.curJobId = j.jobId; this.height = j.height; this.difficulty = parseTarget(j.target).difficulty;
+      this.emit('job', j);
+      await this.miner.setSeed(j.seedHash);
+      if (this.curJobId === j.jobId) this.miner.setJob({ jobId: j.jobId, blob: j.blob, target: j.target });
+    });
+  }
+  async start() { await this.client.connect(); }
+  hashrate() { return this.miner.hashrate(); }
+  async stop() { this.miner.stop(); this.client.close(); await this.miner.terminate(); }
+}

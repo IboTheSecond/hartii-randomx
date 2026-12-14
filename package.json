@@ -8,7 +8,7 @@
   "engines": { "node": ">=20" },
   "bin": { "hartii-randomx": "src/cli.mjs" },
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.mjs\"",
     "vectors": "node src/cli.mjs test",
     "bench": "node src/cli.mjs bench"
   }

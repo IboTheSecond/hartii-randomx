@@ -11,10 +11,11 @@ const WORKER_URL = new URL('./worker.mjs', import.meta.url);
  * mode: 'full' (2 GiB dataset built once, fast hashing) or 'light' (256 MiB cache only, ~100x slower).
  */
 export class Miner extends EventEmitter {
-  constructor({ threads, mode = 'full' }) {
+  constructor({ threads, mode = 'full', skipFill = false }) {
     super();
     this.threads = threads;
     this.mode = mode;
+    this.skipFill = skipFill; // timing runs only: leaves the dataset unfilled (hashes are NOT valid)
     this.full = mode === 'full';
     this.cacheSab = new SharedArrayBuffer(CACHE_WORDS * 4);
     this.datasetSab = this.full ? new SharedArrayBuffer(DATASET_WORDS * 4) : null;
@@ -62,7 +63,7 @@ export class Miner extends EventEmitter {
     await w0;
     this.emit('status', 'cache ready in ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s');
     await this.#all('programsDone', () => ({ type: 'programs', keyHex: seedHex }));
-    if (this.full) {
+    if (this.full && !this.skipFill) {
       this.fillItems = 0;
       const t1 = Date.now();
       const per = Math.ceil(DATASET_ITEMS / this.threads);

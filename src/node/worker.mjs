@@ -44,7 +44,7 @@ parentPort.on('message', (m) => {
       break;
     }
     case 'fill': {
-      const step = 65536;
+      const step = 8192;
       for (let s = m.start; s < m.end; s += step) {
         fillDatasetRange(cache, dataset, s, Math.min(m.end, s + step));
         parentPort.postMessage({ type: 'fillProgress', items: Math.min(m.end, s + step) - s });

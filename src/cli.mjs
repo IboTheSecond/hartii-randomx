@@ -15,7 +15,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
-      if (['tls', 'full', 'light'].includes(k)) o[k] = true; else o[k] = argv[++i];
+      if (['tls', 'full', 'light', 'skip-fill'].includes(k)) o[k] = true; else o[k] = argv[++i];
     } else o._.push(a);
   }
   return o;
@@ -83,12 +83,12 @@ async function cmdBench(o) {
   console.log(`light mode (cache only), 1 thread: ${(n * 1000 / (Date.now() - t)).toFixed(2)} H/s`);
   if (o.full) {
     const { Miner } = await import('./node/miner.mjs');
-    const m = new Miner({ threads, mode: 'full' });
+    const m = new Miner({ threads, mode: 'full', skipFill: !!o['skip-fill'] });
     m.on('status', (s) => console.log(s));
     await m.setSeed(bytesToHex(key));
     m.setJob({ jobId: 'bench', blob: '00'.repeat(76), target: '00000001' });
     const secs = Number(o.seconds) || 30;
-    await new Promise((r) => setTimeout(r, 5000));
+    await new Promise((r) => setTimeout(r, (Number(o.warmup) || 5) * 1000));
     let sum = 0, k = 0;
     for (let i = 0; i < secs / 5; i++) { await new Promise((r) => setTimeout(r, 5000)); sum += m.hashrate(); k++; console.log(`full mode, ${threads} threads: ${fmt(m.hashrate())} H/s`); }
     console.log(`full mode average: ${fmt(sum / k)} H/s (${threads} threads)`);
@@ -107,44 +107,26 @@ async function cmdMine(o) {
   const mode = o.light ? 'light' : 'full';
   const minutes = Number(o.minutes) || 0;
   const login = o.diff ? `${wallet}+${o.diff}` : wallet;
-  const { Miner } = await import('./node/miner.mjs');
-  const { StratumClient } = await import('./net/stratum.mjs');
-  const miner = new Miner({ threads, mode });
-  const client = new StratumClient({ host, port, login, pass: o.worker || 'hartii', useTls: !!o.tls });
-  let accepted = 0, rejected = 0, lastJob = null, curJobId = null, curDiff = 0, height = 0;
+  const { MiningSession } = await import('./node/session.mjs');
+  const session = new MiningSession({ host, port, login, pass: o.worker || 'hartii', useTls: !!o.tls, threads, mode });
   const started = Date.now();
   const log = (s) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${s}`);
-  miner.on('status', log);
-  miner.on('error', (e) => log('worker error: ' + e.message));
-  miner.on('share', async (s) => {
-    if (s.jobId !== curJobId) { log('stale share dropped'); return; }
-    log(`share found (nonce ${s.nonce}), submitting`);
-    const ok = await client.submit(s.jobId, s.nonce, s.result);
-    if (ok) accepted++; else rejected++;
-  });
-  client.on('accepted', () => log(`share ACCEPTED (${accepted + 1} accepted / ${rejected} rejected)`));
-  client.on('rejected', (i) => log(`share REJECTED ${i.error || JSON.stringify(i.res)}`));
-  client.on('error', (e) => log('pool error: ' + e.message));
-  client.on('disconnected', () => { log('pool connection lost, exiting'); process.exit(1); });
-  client.on('job', async (j) => {
-    lastJob = j; curJobId = j.jobId; height = j.height;
-    const t = parseTarget(j.target); curDiff = t.difficulty;
-    await miner.setSeed(j.seedHash);
-    if (curJobId === j.jobId) miner.setJob({ jobId: j.jobId, blob: j.blob, target: j.target });
-  });
+  session.on('log', log);
+  session.on('accepted', () => log(`share ACCEPTED (${session.accepted} accepted / ${session.rejected} rejected)`));
+  session.on('rejected', (i) => log(`share REJECTED ${i.error || JSON.stringify(i.res)}`));
+  session.on('disconnected', () => { log('pool connection lost, exiting'); process.exit(1); });
   log(`hartii-randomx ${VERSION}: ${mode} mode, ${threads} threads, pool ${host}:${port}${o.diff ? ' (fixed diff ' + o.diff + ')' : ''}`);
-  await client.connect();
+  await session.start();
   log('logged in');
-  const base = host.includes('supportxmr') ? `https://supportxmr.com/api/miner/${wallet}/stats` : null;
-  if (base) log('pool stats: ' + base + '  (dashboard: https://www.supportxmr.com/#/dashboard , paste your address)');
+  if (host.includes('supportxmr')) log(`pool stats: https://supportxmr.com/api/miner/${wallet}/stats  (dashboard: https://www.supportxmr.com/#/dashboard , paste your address)`);
   else log('check your address on the pool web dashboard for ' + host);
   const tick = setInterval(() => {
-    const hr = miner.hashrate();
-    const eta = hr > 0 && curDiff ? ' | ~' + fmt(secondsPerShare(curDiff, hr)) + ' s/share expected at diff ' + fmt(curDiff) : '';
-    log(`${fmt(hr)} H/s | shares ${accepted} ok / ${rejected} rejected | height ${height || '-'}${eta}`);
-    if (minutes && Date.now() - started > minutes * 60000) { log('time limit reached, stopping'); clearInterval(tick); miner.stop(); client.close(); miner.terminate().then(() => process.exit(0)); }
+    const hr = session.hashrate();
+    const eta = hr > 0 && session.difficulty ? ' | ~' + fmt(secondsPerShare(session.difficulty, hr)) + ' s/share expected at diff ' + fmt(session.difficulty) : '';
+    log(`${fmt(hr)} H/s | shares ${session.accepted} ok / ${session.rejected} rejected | height ${session.height || '-'}${eta}`);
+    if (minutes && Date.now() - started > minutes * 60000) { log('time limit reached, stopping'); clearInterval(tick); session.stop().then(() => process.exit(0)); }
   }, 15000);
-  process.on('SIGINT', () => { miner.stop(); client.close(); process.exit(0); });
+  process.on('SIGINT', () => { session.stop().then(() => process.exit(0)); });
 }
 
 const o = parseArgs(process.argv.slice(2));
