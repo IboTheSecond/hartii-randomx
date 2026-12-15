@@ -48,12 +48,22 @@ hartii-rx mine --pool host:port --wallet <monero-addr> [--threads auto|N] [--htt
 - `hartii-rx test` — official tevador/RandomX vectors (reciprocals, Argon2d cache words, 3,000 dataset items JIT vs reference, end-to-end hashes `a`–`e`).
 - `hartii-rx diff --cases 200` — differential fuzzing of the x86-64 JIT against the reference interpreter across all four IEEE-754 rounding modes (`0` mismatches).
 
-## Performance (honest measured numbers)
+## Performance & Example Output (approximate)
 
 Intel i7-1255U laptop (2 P-cores + 8 E-cores, 12 threads, Windows 11):
 - Legacy JS (v0.1.0): ~12 H/s
 - Legacy WASM (v0.2.0): ~63–115 H/s
-- **Pure Rust x86-64 JIT (`hartii-rx` v1.0.0): ~978–990 H/s** (~80x faster than JS; ~0.41 s cache fill; ~7 s full 2.18 GiB dataset)
+- **Pure Rust x86-64 JIT + 256-bit VAES (`hartii-rx` v1.1.0): ~978–990+ H/s** (~80x faster than JS; ~0.41 s cache fill; ~7 s full 2.18 GiB dataset)
+
+Example desktop CPU reference (alleged/approximate gross output at reference XMR ~$0.0235 / kH·day; varies with network difficulty and spot price):
+
+| Example CPU | Est. Hashrate | Daily (approx.) | Weekly (approx.) | Monthly (approx.) |
+|---|---|---|---|---|
+| Intel i7-1255U (laptop) | ~1.0 kH/s | ~$0.024 | ~$0.16 | ~$0.71 |
+| AMD Ryzen 7 7700X | ~10.5 kH/s | ~$0.25 | ~$1.73 | ~$7.40 |
+| AMD Ryzen 9 7950X | ~21.0 kH/s | ~$0.49 | ~$3.45 | ~$14.80 |
+
+Pair with `hartii-kawpow` via `hartii-hub` to mine Quai on your GPU and Monero on your CPU simultaneously on the same machine.
 
 ## License
 

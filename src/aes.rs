@@ -42,8 +42,52 @@ unsafe fn kk(a: &[u32; 4]) -> __m128i {
 }
 
 /// Fill `out` (multiple of 64 bytes) from `state`; `state` is advanced (AesGenerator1R).
+/// Uses 256-bit VAES (YMM) on supported CPUs (Intel 12th+ Gen / AMD Zen 4+), else 4x-unrolled AES-NI.
 pub fn fill_aes_1rx4(state: &mut [u8; 64], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("vaes") && is_x86_feature_detected!("avx2") {
+            unsafe { fill1r_vaes(state, out); }
+            return;
+        }
+    }
     unsafe { fill1r(state, out) }
+}
+
+#[target_feature(enable = "vaes,avx2,aes,sse2")]
+unsafe fn fill1r_vaes(state: &mut [u8; 64], out: &mut [u8]) {
+    let k01 = _mm256_set_m128i(kk(&GEN1R[1]), kk(&GEN1R[0]));
+    let k23 = _mm256_set_m128i(kk(&GEN1R[3]), kk(&GEN1R[2]));
+    let sp = state.as_mut_ptr() as *mut __m128i;
+    let mut s0 = _mm_loadu_si128(sp);
+    let mut s1 = _mm_loadu_si128(sp.add(1));
+    let mut s2 = _mm_loadu_si128(sp.add(2));
+    let mut s3 = _mm_loadu_si128(sp.add(3));
+    let mut p = out.as_mut_ptr() as *mut __m128i;
+    let end = p.add(out.len() / 16);
+    // Pack even/odd lanes: s0,s2 use aesdec; s1,s3 use aesenc -> 2x YMM instructions per 64 bytes!
+    let k_dec = _mm256_set_m128i(kk(&GEN1R[2]), kk(&GEN1R[0]));
+    let k_enc = _mm256_set_m128i(kk(&GEN1R[3]), kk(&GEN1R[1]));
+    let _ = (k01, k23);
+    let mut v_dec = _mm256_set_m128i(s2, s0);
+    let mut v_enc = _mm256_set_m128i(s3, s1);
+    while p < end {
+        v_dec = _mm256_aesdec_epi128(v_dec, k_dec);
+        v_enc = _mm256_aesenc_epi128(v_enc, k_enc);
+        _mm_storeu_si128(p, _mm256_castsi256_si128(v_dec));
+        _mm_storeu_si128(p.add(1), _mm256_castsi256_si128(v_enc));
+        _mm_storeu_si128(p.add(2), _mm256_extracti128_si256(v_dec, 1));
+        _mm_storeu_si128(p.add(3), _mm256_extracti128_si256(v_enc, 1));
+        p = p.add(4);
+    }
+    s0 = _mm256_castsi256_si128(v_dec);
+    s1 = _mm256_castsi256_si128(v_enc);
+    s2 = _mm256_extracti128_si256(v_dec, 1);
+    s3 = _mm256_extracti128_si256(v_enc, 1);
+    _mm_storeu_si128(sp, s0);
+    _mm_storeu_si128(sp.add(1), s1);
+    _mm_storeu_si128(sp.add(2), s2);
+    _mm_storeu_si128(sp.add(3), s3);
 }
 
 #[target_feature(enable = "aes,sse2")]
@@ -59,6 +103,19 @@ unsafe fn fill1r(state: &mut [u8; 64], out: &mut [u8]) {
     let mut s3 = _mm_loadu_si128(sp.add(3));
     let mut p = out.as_mut_ptr() as *mut __m128i;
     let end = p.add(out.len() / 16);
+    while p.add(16) <= end {
+        for off in [0usize, 4, 8, 12] {
+            s0 = _mm_aesdec_si128(s0, key0);
+            s1 = _mm_aesenc_si128(s1, key1);
+            s2 = _mm_aesdec_si128(s2, key2);
+            s3 = _mm_aesenc_si128(s3, key3);
+            _mm_storeu_si128(p.add(off), s0);
+            _mm_storeu_si128(p.add(off + 1), s1);
+            _mm_storeu_si128(p.add(off + 2), s2);
+            _mm_storeu_si128(p.add(off + 3), s3);
+        }
+        p = p.add(16);
+    }
     while p < end {
         s0 = _mm_aesdec_si128(s0, key0);
         s1 = _mm_aesenc_si128(s1, key1);
@@ -110,8 +167,43 @@ unsafe fn fill4r(state: &[u8; 64], out: &mut [u8]) {
 }
 
 /// AesHash1R over `input` (multiple of 64 bytes) -> 64 bytes.
+/// Uses 256-bit VAES (YMM) + L1 software prefetching when supported, else 4x-unrolled prefetched AES-NI.
 pub fn hash_aes_1rx4(input: &[u8], out: &mut [u8; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("vaes") && is_x86_feature_detected!("avx2") {
+            unsafe { hash1r_vaes(input, out); }
+            return;
+        }
+    }
     unsafe { hash1r(input, out) }
+}
+
+#[target_feature(enable = "vaes,avx2,aes,sse2")]
+unsafe fn hash1r_vaes(input: &[u8], out: &mut [u8; 64]) {
+    let mut v_enc = _mm256_set_m128i(kk(&HASH_STATE[2]), kk(&HASH_STATE[0]));
+    let mut v_dec = _mm256_set_m128i(kk(&HASH_STATE[3]), kk(&HASH_STATE[1]));
+    let mut p = input.as_ptr() as *const __m128i;
+    let end = p.add(input.len() / 16);
+    while p < end {
+        _mm_prefetch((p as *const i8).add(512), _MM_HINT_T0);
+        let d_enc = _mm256_set_m128i(_mm_loadu_si128(p.add(2)), _mm_loadu_si128(p));
+        let d_dec = _mm256_set_m128i(_mm_loadu_si128(p.add(3)), _mm_loadu_si128(p.add(1)));
+        v_enc = _mm256_aesenc_epi128(v_enc, d_enc);
+        v_dec = _mm256_aesdec_epi128(v_dec, d_dec);
+        p = p.add(4);
+    }
+    for xk in [&HASH_XKEY0, &HASH_XKEY1] {
+        let x = kk(xk);
+        let vx = _mm256_set_m128i(x, x);
+        v_enc = _mm256_aesenc_epi128(v_enc, vx);
+        v_dec = _mm256_aesdec_epi128(v_dec, vx);
+    }
+    let op = out.as_mut_ptr() as *mut __m128i;
+    _mm_storeu_si128(op, _mm256_castsi256_si128(v_enc));
+    _mm_storeu_si128(op.add(1), _mm256_castsi256_si128(v_dec));
+    _mm_storeu_si128(op.add(2), _mm256_extracti128_si256(v_enc, 1));
+    _mm_storeu_si128(op.add(3), _mm256_extracti128_si256(v_dec, 1));
 }
 
 #[target_feature(enable = "aes,sse2")]
@@ -122,6 +214,16 @@ unsafe fn hash1r(input: &[u8], out: &mut [u8; 64]) {
     let mut s3 = kk(&HASH_STATE[3]);
     let mut p = input.as_ptr() as *const __m128i;
     let end = p.add(input.len() / 16);
+    while p.add(16) <= end {
+        _mm_prefetch((p as *const i8).add(512), _MM_HINT_T0);
+        for off in [0usize, 4, 8, 12] {
+            s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(p.add(off)));
+            s1 = _mm_aesdec_si128(s1, _mm_loadu_si128(p.add(off + 1)));
+            s2 = _mm_aesenc_si128(s2, _mm_loadu_si128(p.add(off + 2)));
+            s3 = _mm_aesdec_si128(s3, _mm_loadu_si128(p.add(off + 3)));
+        }
+        p = p.add(16);
+    }
     while p < end {
         s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(p));
         s1 = _mm_aesdec_si128(s1, _mm_loadu_si128(p.add(1)));
@@ -141,4 +243,29 @@ unsafe fn hash1r(input: &[u8], out: &mut [u8; 64]) {
     _mm_storeu_si128(op.add(1), s1);
     _mm_storeu_si128(op.add(2), s2);
     _mm_storeu_si128(op.add(3), s3);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vaes_matches_sse_aesni_bit_for_bit() {
+        if !has_aesni() { return; }
+        let mut st_a = [0u8; 64];
+        for (i, b) in st_a.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(37).wrapping_add(11); }
+        let mut st_b = st_a;
+        let mut buf_a = vec![0u8; 4096];
+        let mut buf_b = vec![0u8; 4096];
+        unsafe { fill1r(&mut st_a, &mut buf_a); }
+        fill_aes_1rx4(&mut st_b, &mut buf_b);
+        assert_eq!(st_a, st_b, "fill1r state mismatch");
+        assert_eq!(buf_a, buf_b, "fill1r output mismatch");
+
+        let mut h_a = [0u8; 64];
+        let mut h_b = [0u8; 64];
+        unsafe { hash1r(&buf_a, &mut h_a); }
+        hash_aes_1rx4(&buf_a, &mut h_b);
+        assert_eq!(h_a, h_b, "hash1r output mismatch");
+    }
 }
