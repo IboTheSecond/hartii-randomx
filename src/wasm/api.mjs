@@ -42,6 +42,7 @@ export class WasmEngine {
   }
   /** The thread's hasher (full mode when the plan has a dataset). */
   hasher(mode = 'interp') {
+    if (this.vm && this.vm.mode !== mode) this.vm = null;
     if (!this.vm) this.vm = new WasmVM(this.rt, this.mem, this.plan, this.thread, (i, o) => this.ss.item(i, o), mode);
     return this.vm;
   }

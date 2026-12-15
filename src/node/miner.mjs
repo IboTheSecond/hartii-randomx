@@ -13,7 +13,7 @@ const WORKER_URL = new URL('./worker.mjs', import.meta.url);
  */
 export class Miner extends EventEmitter {
   /** engine: 'wasm' (default when supported) or 'js' (pure JavaScript reference engine). */
-  constructor({ threads, mode = 'full', skipFill = false, engine, extraContexts = 0 }) {
+  constructor({ threads, mode = 'full', skipFill = false, engine, extraContexts = 0, vm = 'interp' }) {
     super();
     this.threads = threads;
     this.mode = mode;
@@ -36,7 +36,7 @@ export class Miner extends EventEmitter {
     this.busy = false;
     this.pendingJob = null;
     for (let i = 0; i < threads; i++) {
-      const w = new Worker(WORKER_URL, { workerData: { engine: this.engine, mem: this.mem, threads: threads + extraContexts, full: this.full, cacheSab: this.cacheSab, datasetSab: this.datasetSab, threadIndex: i } });
+      const w = new Worker(WORKER_URL, { workerData: { engine: this.engine, vm, mem: this.mem, threads: threads + extraContexts, full: this.full, cacheSab: this.cacheSab, datasetSab: this.datasetSab, threadIndex: i } });
       w.on('message', (m) => this.#onMsg(i, m));
       w.on('error', (e) => this.emit('error', e));
       this.workers.push(w);

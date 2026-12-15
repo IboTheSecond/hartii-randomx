@@ -1,7 +1,7 @@
 {
   "name": "hartii-randomx",
-  "version": "0.1.0",
-  "description": "Hartii Labs RandomX (rx/0) CPU miner in pure JavaScript. No dependencies.",
+  "version": "0.2.0",
+  "description": "Hartii Labs RandomX (rx/0) CPU miner in JavaScript and WebAssembly. No dependencies.",
   "type": "module",
   "license": "MIT",
   "private": true,

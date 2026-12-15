@@ -6,9 +6,9 @@ import { parseTarget } from '../net/protocol.mjs';
 
 /** Events: 'log' (string), 'accepted', 'rejected', 'job', 'disconnected'. */
 export class MiningSession extends EventEmitter {
-  constructor({ host, port, login, pass = 'hartii', useTls = false, threads, mode = 'full', engine }) {
+  constructor({ host, port, login, pass = 'hartii', useTls = false, threads, mode = 'full', engine, vm }) {
     super();
-    this.miner = new Miner({ threads, mode, engine });
+    this.miner = new Miner({ threads, mode, engine, vm });
     this.client = new StratumClient({ host, port, login, pass, useTls });
     this.accepted = 0; this.rejected = 0; this.height = 0; this.difficulty = 0; this.curJobId = null;
     this.stopped = false;

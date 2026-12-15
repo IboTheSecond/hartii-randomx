@@ -75,7 +75,25 @@ async function cmdTestWasm(o) {
       check(got === v.hash, `hash ${v.name} (${full ? 'full' : 'light'} mode, ${Date.now() - t1} ms)${got === v.hash ? '' : ' got ' + got}`);
     }
   }
-  if (miner) { await miner.terminate(); }
+  if (miner) {
+    // threads mine real shares from the shared dataset; the main thread must reproduce every hash
+    const { setNonce } = await import('./net/protocol.mjs');
+    const shares = [];
+    miner.on('share', (s) => shares.push(s));
+    const blobHex = Array.from({ length: 76 }, (_, i) => (i * 5 + 3) & 255).map((x) => x.toString(16).padStart(2, '0')).join('');
+    miner.setJob({ jobId: 'selftest', blob: blobHex, target: 'ffffffff' });
+    const dl = Date.now() + 90000;
+    while (shares.length < 4 && Date.now() < dl) await new Promise((r) => setTimeout(r, 250));
+    miner.stop();
+    check(shares.length >= 4, 'worker threads produced shares (' + shares.length + ')');
+    const vm = eng.hasher();
+    for (const s of shares.slice(0, 4)) {
+      const blob = hexToBytes(blobHex);
+      setNonce(blob, parseInt(s.nonce.match(/../g).reverse().join(''), 16));
+      check(bytesToHex(vm.hash(blob)) === s.result, 'worker share nonce ' + s.nonce + ' reproduced by the main thread');
+    }
+    await miner.terminate();
+  }
   console.log(fails ? `${fails} FAILED` : 'all vectors pass (wasm engine)');
   process.exitCode = fails ? 1 : 0;
 }
@@ -177,7 +195,7 @@ async function cmdBenchWasm(o) {
   for (let i = 0; i < R; i++) eng.ss.fill(1000 * i, 1000 * i + 32768, spad);
   const us = Number(process.hrtime.bigint() - t) / (R * 32768) / 1000;
   console.log(`dataset item: ${us.toFixed(2)} us/item/thread -> full dataset (34078718 items) ~ ${(34078718 * us / 1e6 / threads).toFixed(0)} s on ${threads} threads`);
-  const vm = eng.hasher();
+  const vm = eng.hasher(o['wasm-vm'] || 'interp');
   const input = enc.encode('bench');
   vm.hash(input); vm.hash(input);
   for (const k in vm.stats) vm.stats[k] = 0;
@@ -188,7 +206,7 @@ async function cmdBenchWasm(o) {
   console.log(`  per hash: programs ${(vm.stats.run / n).toFixed(1)} ms (VM, including dataset items in light mode), decode ${(vm.stats.prep / n).toFixed(2)} ms, AES ${(vm.stats.aes / n).toFixed(2)} ms, blake2b ${(vm.stats.blake / n).toFixed(2)} ms`);
   if (o.full) {
     const { Miner } = await import('./node/miner.mjs');
-    const m = new Miner({ threads, mode: 'full', engine: 'wasm', skipFill: !!o['skip-fill'] });
+    const m = new Miner({ threads, mode: 'full', engine: 'wasm', skipFill: !!o['skip-fill'], vm: o['wasm-vm'] });
     m.on('status', (s) => console.log(s));
     const tb = Date.now();
     await m.setSeed(bytesToHex(key));
@@ -224,7 +242,7 @@ async function cmdMine(o) {
   const minutes = Number(o.minutes) || 0;
   const login = o.diff ? `${wallet}+${o.diff}` : wallet;
   const { MiningSession } = await import('./node/session.mjs');
-  const session = new MiningSession({ host, port, login, pass: o.worker || 'hartii', useTls: !!o.tls, threads, mode, engine });
+  const session = new MiningSession({ host, port, login, pass: o.worker || 'hartii', useTls: !!o.tls, threads, mode, engine, vm: o['wasm-vm'] });
   const started = Date.now();
   const log = (s) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${s}`);
   session.on('log', log);
@@ -250,4 +268,4 @@ const cmd = o._[0];
 if (cmd === 'test') { if (o.engine === 'js') cmdTest(); else if (o.engine === 'wasm' || wasmSupported()) await cmdTestWasm(o); else cmdTest(); }
 else if (cmd === 'bench') await cmdBench(o);
 else if (cmd === 'mine') await cmdMine(o);
-else console.log(`hartii-randomx ${VERSION}\n  node src/cli.mjs test [--engine js|wasm] [--full]\n  node src/cli.mjs bench [--engine js|wasm] [--full] [--threads N] [--seconds S] [--solo]\n  node src/cli.mjs mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--engine js|wasm] [--light] [--diff D] [--tls]`);
+else console.log(`hartii-randomx ${VERSION}\n  node src/cli.mjs test [--engine js|wasm] [--full]\n  node src/cli.mjs bench [--engine js|wasm] [--full] [--threads N] [--seconds S] [--solo]\n  node src/cli.mjs mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--engine js|wasm] [--wasm-vm interp|jit] [--light] [--diff D] [--tls]`);

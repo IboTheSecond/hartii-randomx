@@ -1,9 +1,18 @@
 # hartii-randomx
 
-Hartii Labs' own Monero (RandomX, `rx/0`) CPU miner. Pure JavaScript, zero dependencies, MIT licensed.
+Hartii Labs' own Monero (RandomX, `rx/0`) CPU miner. JavaScript plus hand-assembled WebAssembly, zero dependencies, MIT licensed.
 Written from the public RandomX specification (tevador/RandomX v1.2.1); no third-party miner code or binaries are used or shipped.
 
-Version 0.1.0. Runs on Node 20+ (developed on Node 24, Windows 11).
+Version 0.2.0. Runs on Node 20+ (developed on Node 24, Windows 11).
+
+## Engines (0.2.0)
+
+Two engines, same results (both pass the official vectors):
+
+- `wasm` (default): the hot paths are WebAssembly modules written in this repo by a tiny binary assembler (`src/wasm/asm.mjs`; no wat2wasm, no emscripten). BLAKE2b, AES generators/hash, Argon2d, SuperscalarHash (compiled per seed, i64 locals) and the RandomX VM. The VM is a bytecode interpreter in WASM with native i64 and SIMD f64x2 registers; directed rounding (all four modes) is branch-free SIMD with a guarded scalar fallback, bit-identical to the exact reference. Cache, dataset and per-thread scratchpads live in one shared `WebAssembly.Memory`. At startup the miner runs a self-check against the official vectors (about 4 s) and falls back to the JS engine if it fails or if SIMD/shared memory is missing.
+- `js`: the original pure JavaScript engine (`--engine js`), kept as the readable reference and as fallback.
+
+An experimental per-program WASM JIT (`--wasm-vm jit`, `src/wasm/jit.mjs`) is included. It is correct (tested against the BigInt reference) but slower here, because V8's baseline compiler costs about as much per program as running it. It is not the default.
 
 ## What is in it
 
@@ -15,6 +24,7 @@ Version 0.1.0. Runs on Node 20+ (developed on Node 24, Windows 11).
 | 64-bit integer math on 32-bit pairs, directed float rounding (all four modes) | `src/engine/math64.mjs`, `fpu.mjs` |
 | Stratum client (XMRig style JSON-RPC), target and nonce helpers | `src/net/stratum.mjs`, `protocol.mjs` |
 | Worker-thread miner (shared 2 GiB dataset), session glue | `src/node/miner.mjs`, `worker.mjs`, `session.mjs` |
+| WASM runtime (assembler, BLAKE2b, AES, FPU, Argon2d, SuperscalarHash, VM, optional JIT) | `src/wasm/*.mjs` |
 | CLI | `src/cli.mjs` |
 
 The engine (`src/engine`, `src/net/protocol.mjs`) uses no Node-only APIs and can be reused in a browser. Only `src/node` and `src/net/stratum.mjs` need Node.
@@ -34,8 +44,8 @@ Two real bugs were found by that method during development and are covered by re
 ## Usage
 
 ```
-node src/cli.mjs test                          # official vectors (about 1-2 minutes)
-node src/cli.mjs bench [--full] [--threads N]  # measure; --full builds the 2 GiB dataset
+node src/cli.mjs test [--engine js|wasm] [--full]   # official vectors (wasm about 30 s; --full also builds the dataset and re-checks worker shares)
+node src/cli.mjs bench [--engine js|wasm] [--full] [--threads N] [--solo]  # measure; --full builds the 2 GiB dataset
 node src/cli.mjs mine --pool host:port --wallet <monero address> [--threads N] [--minutes M] [--diff D] [--light] [--tls]
 ```
 
@@ -48,18 +58,22 @@ node src/cli.mjs mine --pool host:port --wallet <monero address> [--threads N] [
 
 ## Measured numbers (honest)
 
-Machine: i7-1255U (2 performance + 8 efficiency cores, 12 threads), 15.7 GiB RAM (about 2 GiB free at the time), Windows 11, Node 24.15. Another CPU-heavy node process (an unrelated miner of the owner's) was running during every measurement, so these are loaded-machine numbers; an idle machine will be somewhat better.
+Machine: i7-1255U (2 performance + 8 efficiency cores, 12 threads), 15.7 GiB RAM, Windows 11, Node 24.15. The laptop was shared with the owner's other CPU-heavy processes (40 to 70 percent load) during every measurement, so these are loaded-machine numbers; run-to-run spread is large (the 10-thread figure rose to about 115 H/s when the load dropped). Both columns measured the same day on the same machine, except the 0.1.0 full-mode rate, which is the 0.1.0 README figure.
 
-| What | Result |
-|---|---|
-| Argon2d cache fill, 1 thread | 18 to 48 s (varies with load) |
-| Dataset item (after JIT warm-up) | 55 to 105 microseconds per item per thread |
-| Full dataset build (34,078,718 items, 10 threads) | about 25 minutes on the loaded laptop (the ideal figure from the item rate is 6 to 10 minutes). Done once per seed, the seed changes about every 2.8 days |
-| JIT warm-up | about 30 s before dataset threads reach full speed; the hashing loop needs about 1 minute |
-| Light mode (cache only), 1 thread | 0.1 to 0.4 H/s (unusable for mining) |
-| **Full mode, 10 threads, steady state** | **about 12 H/s** (11.9 H/s average over a 60 s window, range 10.5 to 13.3) |
+| What | 0.1.0 (js engine) | 0.2.0 (wasm engine) |
+|---|---|---|
+| Argon2d cache fill, 1 thread | 10.8 to 18 s | 2.7 s |
+| SuperscalarHash dataset item | 129 us | 7.7 us |
+| Full dataset build, 10 threads | about 25 min measured; 440 s ideal | 26 to 37 s |
+| Light mode hash (cache only), 1 thread | 0.31 H/s | 4.3 H/s |
+| Full mode, 1 thread alone | not measured | 8.7 to 11.6 H/s |
+| **Full mode, 10 threads, 60 s average** | **about 12 H/s** | **63 and 80 H/s (two runs), 115 H/s at low load** |
 
-For comparison, a native RandomX miner gets several hundred H/s on this chip. A JavaScript interpreter of a JIT-oriented algorithm is simply much slower: expect roughly 20x to 40x less. The honest summary is that this miner is correct and works, and is slow.
+Per hash (1 thread): VM programs about 60 ms, AES scratchpad fill and hash about 7 ms, BLAKE2b under 0.1 ms.
+
+How close to XMRig: no public XMRig figure for the i7-1255U was found (the closest published number is a desktop i7-12700 at 5.26 kH/s, https://pool.kryptex.com/device/cpu/Intel/i7-12700, retrieved 2026-12-15); the owner's estimate for this laptop is 2 to 3 kH/s (unverified, run `xmrig --bench=1M` to get it). Against that estimate this miner is about 3 to 5 percent of XMRig, not parity.
+
+What limits it: the VM is an interpreter, and a WASM interpreter has one indirect dispatch jump per RandomX instruction. On random programs that jump is mispredicted almost every time: measured 3 ns per instruction when the instruction repeats, 14 ns on random mixes on a P-core, 30 to 48 ns on an E-core. Eight of the ten mining threads here run on E-cores. Native miners generate straight-line machine code and have none of this. A per-program WASM JIT removes the dispatch but V8 has to compile every program (8 per hash, all different); measured Liftoff compile cost was about as large as the execution itself, and TurboFan about 10x more. Pure JS/WASM realistically lands at roughly 10 to 25 percent of native; the remaining levers are listed in CHANGELOG.md.
 
 ## Expected time per share and earnings
 

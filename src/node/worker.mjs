@@ -61,7 +61,7 @@ parentPort.on('message', (m) => {
       break;
     }
     case 'ready': {
-      if (eng) vm = eng.hasher();
+      if (eng) vm = eng.hasher(workerData.vm || 'interp');
       else vm = new RandomXVM(dataset && m.full ? { dataset } : { cache });
       parentPort.postMessage({ type: 'readyDone' });
       break;
