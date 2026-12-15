@@ -255,7 +255,28 @@ impl Asm {
         let rel = target - (base + self.pos() as i64 + 4);
         self.d32(rel as i32);
     }
+    pub fn jmp_fwd(&mut self) -> usize {
+        self.b(0xE9);
+        self.d32(0);
+        self.pos()
+    }
+    pub fn cmp_rm32(&mut self, r: u8, m: Mem) { self.alu_rm(7, false, r, m) }
+    /// Prefetch with hint 0 = NTA, 1 = T0, 2 = T1, 3 = T2.
+    pub fn prefetch_hint(&mut self, m: Mem, hint: u8) { self.emit(None, false, &[0x0F, 0x18], hint, Rm::M(m), false) }
+    /// Forward conditional jump with a placeholder displacement; returns the patch position.
+    pub fn jcc_fwd(&mut self, cc: u8) -> usize {
+        self.b(0x0F);
+        self.b(0x80 | cc);
+        self.d32(0);
+        self.pos()
+    }
+    /// Make the forward jump recorded at `at` land on the current position.
+    pub fn patch_here(&mut self, at: usize) {
+        let rel = (self.pos() - at) as i32;
+        self.buf[at - 4..at].copy_from_slice(&rel.to_le_bytes());
+    }
     pub const JZ: u8 = 4;
+    pub const JE: u8 = 4;
     pub const JNZ: u8 = 5;
 
     // ---- SSE ----

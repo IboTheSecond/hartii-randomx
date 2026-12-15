@@ -166,11 +166,22 @@ pub struct JitCtx {
     pub scratch: u64,       // 280
     pub iter: u32,          // 288
     pub fprc: u32,          // 292
-    pub _pad: [u64; 1],     // 296
+    pub mxcsr: u32,         // 296
+    pub _pad: u32,
     pub mask_and: [u64; 2], // 304
     pub mask_or: [u64; 2],  // 320
     pub scal: [u64; 2],     // 336
+    pub sp0: u64,           // 352
+    pub sp1: u64,           // 360
 }
+
+/// Two contexts back to back for the interleaved (two hashes per thread) JIT.
+#[repr(C)]
+pub struct PairCtx {
+    pub a: JitCtx,
+    pub b: JitCtx,
+}
+pub const CTX_SIZE: i32 = std::mem::size_of::<JitCtx>() as i32;
 const O_R: i32 = 0;
 const O_F: i32 = 64;
 const O_E: i32 = 128;
@@ -184,15 +195,42 @@ const O_FPRC: i32 = 292;
 const O_AND: i32 = 304;
 const O_OR: i32 = 320;
 const O_SCAL: i32 = 336;
+const O_MXCSR: i32 = 296;
+const O_SP0: i32 = 352;
+const O_SP1: i32 = 360;
 
 pub const L1_MASK: u32 = 16376;
 pub const L2_MASK: u32 = 262136;
 pub const L3_MASK: u32 = 2097144;
 
+/// Code-generation variants that were chosen by micro-benchmark (`hartii-rx tune`).
+#[derive(Clone, Copy, Debug)]
+pub struct Opts {
+    /// ISWAP_R as three movs through rax (true) or xchg (false)
+    pub swap_movs: bool,
+    /// CFROUND: skip ldmxcsr when the rounding mode does not change
+    pub mxcsr_skip: bool,
+    /// dataset prefetch hint: 0 none, 1 T0, 2 NTA, 3 T1
+    pub prefetch: u8,
+}
+impl Default for Opts {
+    fn default() -> Opts {
+        Opts { swap_movs: true, mxcsr_skip: true, prefetch: 1 }
+    }
+}
+
 pub type ProgFn = unsafe extern "system" fn(*mut JitCtx);
 
 pub const REGION_OFF: usize = 1024;
 pub const EPI_OFF: usize = 512;
+pub const EPI2_OFF: usize = 768;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Single,
+    PairA,
+    PairB,
+}
 
 /// Emitted ONCE per thread: prologue (saves callee-saved state, loads the context, sets MXCSR), ends with a
 /// jump into the patched program region.
@@ -221,6 +259,7 @@ pub fn emit_prologue(a: &mut Asm) {
     a.shl_ri32(RAX, 13);
     a.or_ri32(RAX, 0x9FC0);
     a.store32(mem(RSP, 160), RAX);
+    a.store32(mem(RSP, 176), RAX);
     a.ldmxcsr(mem(RSP, 160));
     a.load32(RSI, mem(RBP, O_MX));
     a.load32(RDI, mem(RBP, O_MA));
@@ -252,12 +291,44 @@ pub fn emit_epilogue(a: &mut Asm) {
         a.pop(x);
     }
     a.ret();
-    assert!(a.pos() < REGION_OFF - EPI_OFF);
+    assert!(a.pos() < EPI2_OFF - EPI_OFF);
+}
+
+/// Epilogue for the interleaved JIT: state is already stored by the loop tails.
+pub fn emit_epilogue2(a: &mut Asm) {
+    a.clear();
+    a.ldmxcsr(mem(RSP, 168));
+    for k in 0..10u8 {
+        a.movaps_load(6 + k, mem(RSP, 16 * k as i32));
+    }
+    a.add_ri64_rsp(0xB8);
+    for x in [15, 14, 13, 12, RDI, RSI, RBP, RBX] {
+        a.pop(x);
+    }
+    a.ret();
 }
 
 /// Patched per program: loop head, the 256-instruction body, loop tail. Positions are relative to REGION_OFF.
-pub fn emit_region(a: &mut Asm, dec: &Decoded) {
-    a.clear();
+pub fn emit_region(a: &mut Asm, dec: &Decoded, opts: &Opts, mode: Mode) -> Option<usize> {
+    if mode != Mode::PairB {
+        a.clear();
+    }
+    let pair = mode != Mode::Single;
+    let co: i32 = if mode == Mode::PairB { CTX_SIZE } else { 0 };
+    let mxslot = if pair { mem(RBP, co + O_MXCSR) } else { mem(RSP, 176) };
+    if pair {
+        a.ldmxcsr(mxslot);
+        for i in 0..8u8 {
+            a.load64(r(i), mem(RBP, co + O_R + 8 * i as i32));
+        }
+        for k in 0..4u8 {
+            a.movaps_load(8 + k, mem(RBP, co + O_A + 16 * k as i32));
+        }
+        a.movaps_load(14, mem(RBP, co + O_OR));
+        a.load64(RBX, mem(RBP, co + O_SP));
+        a.load32(RSI, mem(RBP, co + O_SP0));
+        a.load32(RDI, mem(RBP, co + O_SP1));
+    }
     let loop_start = a.pos();
     let (rr0, rr1, rr2, rr3) = (dec.rr[0], dec.rr[1], dec.rr[2], dec.rr[3]);
     a.mov_rr(RAX, r(rr0));
@@ -359,7 +430,15 @@ pub fn emit_region(a: &mut Asm, dec: &Decoded) {
                     if op.kind == Kind::IrorR { a.ror_cl(d) } else { a.rol_cl(d) }
                 }
             }
-            Kind::IswapR => a.xchg_rr(d, s),
+            Kind::IswapR => {
+                if opts.swap_movs {
+                    a.mov_rr(RAX, d);
+                    a.mov_rr(d, s);
+                    a.mov_rr(s, RAX);
+                } else {
+                    a.xchg_rr(d, s)
+                }
+            }
             Kind::FswapR => a.shufpd_swap(fd),
             Kind::FaddR => a.addpd(fd, 8 + op.src),
             Kind::FsubR => a.subpd(fd, 8 + op.src),
@@ -393,8 +472,24 @@ pub fn emit_region(a: &mut Asm, dec: &Decoded) {
                 a.and_ri32(RAX, 3);
                 a.shl_ri32(RAX, 13);
                 a.or_ri32(RAX, 0x9FC0);
-                a.store32(mem(RSP, 160), RAX);
-                a.ldmxcsr(mem(RSP, 160));
+                if opts.mxcsr_skip {
+                    a.cmp_rm32(RAX, mxslot);
+                    let skip = a.jcc_fwd(Asm::JE);
+                    a.store32(mxslot, RAX);
+                    if !pair {
+                        a.store32(mem(RSP, 160), RAX);
+                    }
+                    a.ldmxcsr(if pair { mxslot } else { mem(RSP, 160) });
+                    a.patch_here(skip);
+                } else {
+                    if pair {
+                        a.store32(mxslot, RAX);
+                        a.ldmxcsr(mxslot);
+                    } else {
+                        a.store32(mem(RSP, 160), RAX);
+                        a.ldmxcsr(mem(RSP, 160));
+                    }
+                }
             }
             Kind::Istore => {
                 a.lea32(RAX, mem(d, op.imm as i32));
@@ -407,18 +502,23 @@ pub fn emit_region(a: &mut Asm, dec: &Decoded) {
     starts[256] = a.pos();
 
     // end of iteration
-    a.load32(RAX, mem(RBP, O_MX));
+    a.load32(RAX, mem(RBP, co + O_MX));
     a.xor_rr32(RAX, r(rr2));
     a.xor_rr32(RAX, r(rr3));
     a.and_ri32(RAX, 0x7fffffc0);
-    a.load32(RCX, mem(RBP, O_MA));
-    a.load64(RDX, mem(RBP, O_DS));
-    a.prefetcht0(memx(RDX, RAX, 1, 0));
+    a.load32(RCX, mem(RBP, co + O_MA));
+    a.load64(RDX, mem(RBP, co + O_DS));
+    match opts.prefetch {
+        1 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 1),
+        2 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 0),
+        3 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 2),
+        _ => {}
+    }
     for i in 0..8u8 {
         a.xor_rm(r(i), memx(RDX, RCX, 1, 8 * i as i32));
     }
-    a.store32(mem(RBP, O_MA), RAX);
-    a.store32(mem(RBP, O_MX), RCX);
+    a.store32(mem(RBP, co + O_MA), RAX);
+    a.store32(mem(RBP, co + O_MX), RCX);
     for i in 0..8u8 {
         a.store64(memx(RBX, RDI, 1, 8 * i as i32), r(i));
     }
@@ -428,10 +528,29 @@ pub fn emit_region(a: &mut Asm, dec: &Decoded) {
     }
     a.xor_rr32(RSI, RSI);
     a.xor_rr32(RDI, RDI);
+    if pair {
+        for i in 0..8u8 {
+            a.store64(mem(RBP, co + O_R + 8 * i as i32), r(i));
+        }
+        for k in 0..4u8 {
+            a.movaps_store(mem(RBP, co + O_F + 16 * k as i32), k);
+            a.movaps_store(mem(RBP, co + O_E + 16 * k as i32), 4 + k);
+        }
+        a.store32(mem(RBP, co + O_SP0), RSI);
+        a.store32(mem(RBP, co + O_SP1), RDI);
+        if mode == Mode::PairA {
+            return Some(a.jmp_fwd());
+        }
+        a.dec_m32(mem(RBP, O_ITER));
+        a.jcc_to(Asm::JNZ, 0);
+        a.jmp_abs(EPI2_OFF as i64, REGION_OFF as i64);
+        return None;
+    }
     a.dec_m32(mem(RBP, O_ITER));
     a.jcc_to(Asm::JNZ, loop_start);
 
     a.jmp_abs(EPI_OFF as i64, REGION_OFF as i64);
+    None
 }
 
 pub fn init_ctx_consts(ctx: &mut JitCtx, dec: &Decoded) {
@@ -448,11 +567,12 @@ pub struct ProgJit {
     cap: usize,
     wx: bool,
     asm: Asm,
+    pub opts: Opts,
 }
 unsafe impl Send for ProgJit {}
 
 impl ProgJit {
-    pub fn new(wx: bool) -> Option<ProgJit> {
+    pub fn new(wx: bool, opts: Opts) -> Option<ProgJit> {
         #[cfg(windows)]
         unsafe {
             let cap = 65536;
@@ -461,12 +581,14 @@ impl ProgJit {
             if p.is_null() {
                 return None;
             }
-            let mut pj = ProgJit { ptr: p as *mut u8, cap, wx, asm: Asm::new() };
+            let mut pj = ProgJit { ptr: p as *mut u8, cap, wx, asm: Asm::new(), opts };
             let mut a = Asm::new();
             emit_prologue(&mut a);
             std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr, a.buf.len());
             emit_epilogue(&mut a);
             std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr.add(EPI_OFF), a.buf.len());
+            emit_epilogue2(&mut a);
+            std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr.add(EPI2_OFF), a.buf.len());
             if wx {
                 let mut old = 0u32;
                 sys::VirtualProtect(pj.ptr as *mut _, pj.cap, sys::PAGE_EXECUTE_READ, &mut old);
@@ -476,14 +598,26 @@ impl ProgJit {
         }
         #[cfg(not(windows))]
         {
-            let _ = wx;
+            let _ = (wx, opts);
             None
         }
     }
 
     /// Patch the program region for `dec` and return the entry point.
     pub fn patch(&mut self, dec: &Decoded) -> ProgFn {
-        emit_region(&mut self.asm, dec);
+        emit_region(&mut self.asm, dec, &self.opts, Mode::Single);
+        self.install()
+    }
+
+    /// Patch the region with two interleaved programs (one iteration of A, then one of B, ...).
+    pub fn patch_pair(&mut self, da: &Decoded, db: &Decoded) -> ProgFn {
+        let fix = emit_region(&mut self.asm, da, &self.opts, Mode::PairA).unwrap();
+        self.asm.patch_here(fix);
+        emit_region(&mut self.asm, db, &self.opts, Mode::PairB);
+        self.install()
+    }
+
+    fn install(&mut self) -> ProgFn {
         let len = self.asm.buf.len();
         assert!(REGION_OFF + len <= self.cap);
         #[cfg(windows)]

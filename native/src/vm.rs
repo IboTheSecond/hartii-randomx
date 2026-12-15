@@ -332,7 +332,11 @@ unsafe impl Send for Vm {}
 impl Vm {
     /// `dataset`: Some(ptr) for full mode, else `cache` is required (light mode, interpreter only).
     pub fn new(engine: Engine, dataset: Option<*const u8>, cache: Option<Arc<Cache>>, wx: bool) -> Result<Vm, String> {
-        let scratch = Region::new(SCRATCH_BYTES, false).ok_or("scratchpad alloc failed")?;
+        Vm::with_opts(engine, dataset, cache, wx, Opts::default(), false)
+    }
+
+    pub fn with_opts(engine: Engine, dataset: Option<*const u8>, cache: Option<Arc<Cache>>, wx: bool, opts: Opts, large_scratch: bool) -> Result<Vm, String> {
+        let scratch = Region::new(SCRATCH_BYTES, large_scratch).ok_or("scratchpad alloc failed")?;
         let ctx = Box::new(unsafe { std::mem::zeroed::<JitCtx>() });
         let mut engine = engine;
         if dataset.is_none() {
@@ -342,7 +346,7 @@ impl Vm {
             }
         }
         let pj = if engine == Engine::Jit {
-            Some(ProgJit::new(wx).ok_or("no executable memory")?)
+            Some(ProgJit::new(wx, opts).ok_or("no executable memory")?)
         } else {
             None
         };
@@ -384,7 +388,12 @@ impl Vm {
     }
 
     pub fn pack_regs(&self, out: &mut [u8; 256]) {
-        let c = &*self.ctx;
+        pack_ctx(&self.ctx, out);
+    }
+}
+
+pub fn pack_ctx(c: &JitCtx, out: &mut [u8; 256]) {
+    {
         for i in 0..8 { out[i * 8..i * 8 + 8].copy_from_slice(&c.r[i].to_le_bytes()); }
         for k in 0..4 {
             for j in 0..2 {
@@ -394,7 +403,9 @@ impl Vm {
             }
         }
     }
+}
 
+impl Vm {
     pub fn hash(&mut self, input: &[u8]) -> [u8; 32] {
         let mut state = blake2b64(input);
         let sp = unsafe { std::slice::from_raw_parts_mut(self.scratch.ptr(), SCRATCH_BYTES) };
@@ -414,5 +425,78 @@ impl Vm {
         hash_aes_1rx4(sp, &mut a);
         rf[192..].copy_from_slice(&a);
         blake2b32(&rf)
+    }
+}
+
+/// Two hashes in flight on one thread: the JIT alternates one iteration of each program, so the dataset
+/// prefetch of one hash is covered by the other hash's compute (hides memory latency, costs a second scratchpad).
+pub struct Vm2 {
+    scratch: [Region; 2],
+    ctx: Box<PairCtx>,
+    pj: ProgJit,
+    dataset: *const u8,
+    pub iterations: u32,
+}
+unsafe impl Send for Vm2 {}
+
+fn setup_ctx(ctx: &mut JitCtx, dec: &Decoded, scratch: *mut u8, dataset: *const u8, iters: u32) {
+    ctx.r = [0; 8];
+    ctx.a = unsafe { std::mem::transmute(dec.a) };
+    ctx.ma = dec.ma as u64;
+    ctx.mx = dec.mx as u64;
+    ctx.sp0 = dec.mx as u64;
+    ctx.sp1 = dec.ma as u64;
+    ctx.scratch = scratch as u64;
+    ctx.iter = iters;
+    ctx.dataset = dataset as u64 + dec.dataset_offset;
+    ctx.mask_and = [0x00ff_ffff_ffff_ffff; 2];
+    ctx.mask_or = dec.e_mask;
+    ctx.scal = [0x80F0_0000_0000_0000; 2];
+}
+
+impl Vm2 {
+    pub fn new(dataset: *const u8, wx: bool, opts: Opts, large_scratch: bool) -> Result<Vm2, String> {
+        let s0 = Region::new(SCRATCH_BYTES, large_scratch).ok_or("scratchpad alloc failed")?;
+        let s1 = Region::new(SCRATCH_BYTES, large_scratch).ok_or("scratchpad alloc failed")?;
+        let ctx = Box::new(unsafe { std::mem::zeroed::<PairCtx>() });
+        let pj = ProgJit::new(wx, opts).ok_or("no executable memory")?;
+        Ok(Vm2 { scratch: [s0, s1], ctx, pj, dataset, iterations: ITERATIONS })
+    }
+
+    pub fn hash2(&mut self, input: [&[u8]; 2]) -> [[u8; 32]; 2] {
+        let mut state = [blake2b64(input[0]), blake2b64(input[1])];
+        for h in 0..2 {
+            let sp = unsafe { std::slice::from_raw_parts_mut(self.scratch[h].ptr(), SCRATCH_BYTES) };
+            fill_aes_1rx4(&mut state[h], sp);
+        }
+        self.ctx.a.mxcsr = 0x9FC0;
+        self.ctx.b.mxcsr = 0x9FC0;
+        let mut prog = [[0u8; PROGRAM_BYTES]; 2];
+        let mut rf = [[0u8; 256]; 2];
+        for chain in 0..PROGRAM_COUNT {
+            fill_aes_4rx4(&state[0], &mut prog[0]);
+            fill_aes_4rx4(&state[1], &mut prog[1]);
+            let da = decode(&prog[0]);
+            let db = decode(&prog[1]);
+            setup_ctx(&mut self.ctx.a, &da, self.scratch[0].ptr(), self.dataset, self.iterations);
+            setup_ctx(&mut self.ctx.b, &db, self.scratch[1].ptr(), self.dataset, self.iterations);
+            let f = self.pj.patch_pair(&da, &db);
+            unsafe { f(&mut self.ctx.a as *mut JitCtx) };
+            pack_ctx(&self.ctx.a, &mut rf[0]);
+            pack_ctx(&self.ctx.b, &mut rf[1]);
+            if chain < PROGRAM_COUNT - 1 {
+                state[0] = blake2b64(&rf[0]);
+                state[1] = blake2b64(&rf[1]);
+            }
+        }
+        let mut out = [[0u8; 32]; 2];
+        for h in 0..2 {
+            let sp = unsafe { std::slice::from_raw_parts(self.scratch[h].ptr(), SCRATCH_BYTES) };
+            let mut a = [0u8; 64];
+            hash_aes_1rx4(sp, &mut a);
+            rf[h][192..].copy_from_slice(&a);
+            out[h] = blake2b32(&rf[h]);
+        }
+        out
     }
 }

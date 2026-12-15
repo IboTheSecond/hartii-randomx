@@ -17,7 +17,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
-      if (['tls', 'full', 'light', 'skip-fill', 'no-selfcheck', 'solo'].includes(k)) o[k] = true; else o[k] = argv[++i];
+      if (['tls', 'full', 'light', 'skip-fill', 'no-selfcheck', 'solo', 'per-core', 'no-pin', 'no-large-pages', 'rwx'].includes(k)) o[k] = true; else o[k] = argv[++i];
     } else o._.push(a);
   }
   return o;
@@ -263,9 +263,37 @@ async function cmdMine(o) {
   process.on('SIGINT', () => { session.stop().then(() => process.exit(0)); });
 }
 
+/** Run the native binary (native/ crate) for test|bench|mine. Returns its exit code, or null when it is not available (caller falls back to wasm). */
+async function runNative(cmd, o) {
+  const { existsSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const exe = process.platform === 'win32' ? 'hartii-rx.exe' : 'hartii-rx';
+  const bin = o['native-path'] || process.env.HARTII_RX_NATIVE || fileURLToPath(new URL('../native/target/release/' + exe, import.meta.url));
+  if (!existsSync(bin)) { console.log(`native engine not built (${bin}). Build it: cd native && cargo build --release --offline. Falling back to wasm.`); return null; }
+  if (o.tls) { console.log('the native engine has no TLS (plain TCP only). Falling back to wasm for --tls.'); return null; }
+  if (!['test', 'bench', 'mine'].includes(cmd)) return null;
+  const drop = new Set(['--engine', '--native-path', '--wasm-vm']); // flags with a value that the native binary does not know
+  const dropBool = new Set(['--solo', '--no-selfcheck', '--skip-fill']);
+  const raw = process.argv.slice(2), args = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (drop.has(raw[i])) { i++; continue; }
+    if (dropBool.has(raw[i])) continue;
+    args.push(raw[i]);
+  }
+  const r = spawnSync(bin, args, { stdio: 'inherit' });
+  if (r.error) { console.log('native engine failed to start: ' + r.error.message + '. Falling back to wasm.'); return null; }
+  return r.status ?? 1;
+}
+
 const o = parseArgs(process.argv.slice(2));
 const cmd = o._[0];
+if (o.engine === 'native') {
+  const code = await runNative(cmd, o);
+  if (code !== null) process.exit(code);
+  o.engine = 'wasm';
+}
 if (cmd === 'test') { if (o.engine === 'js') cmdTest(); else if (o.engine === 'wasm' || wasmSupported()) await cmdTestWasm(o); else cmdTest(); }
 else if (cmd === 'bench') await cmdBench(o);
 else if (cmd === 'mine') await cmdMine(o);
-else console.log(`hartii-randomx ${VERSION}\n  node src/cli.mjs test [--engine js|wasm] [--full]\n  node src/cli.mjs bench [--engine js|wasm] [--full] [--threads N] [--seconds S] [--solo]\n  node src/cli.mjs mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--engine js|wasm] [--wasm-vm interp|jit] [--light] [--diff D] [--tls]`);
+else console.log(`hartii-randomx ${VERSION}\n  node src/cli.mjs test [--engine native|js|wasm] [--full]\n  node src/cli.mjs bench [--engine native|js|wasm] [--full] [--threads N] [--seconds S] [--solo]\n  node src/cli.mjs mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--engine native|js|wasm] [--wasm-vm interp|jit] [--light] [--diff D] [--tls]`);

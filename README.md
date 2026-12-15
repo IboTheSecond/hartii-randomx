@@ -75,6 +75,72 @@ How close to XMRig: no public XMRig figure for the i7-1255U was found (the close
 
 What limits it: the VM is an interpreter, and a WASM interpreter has one indirect dispatch jump per RandomX instruction. On random programs that jump is mispredicted almost every time: measured 3 ns per instruction when the instruction repeats, 14 ns on random mixes on a P-core, 30 to 48 ns on an E-core. Eight of the ten mining threads here run on E-cores. Native miners generate straight-line machine code and have none of this. A per-program WASM JIT removes the dispatch but V8 has to compile every program (8 per hash, all different); measured Liftoff compile cost was about as large as the execution itself, and TurboFan about 10x more. Pure JS/WASM realistically lands at roughly 10 to 25 percent of native; the remaining levers are listed in CHANGELOG.md.
 
+## Native engine (`native/`, crate 0.1.0)
+
+A Rust crate, std only, zero dependencies (`cargo build --release --offline`), written from the RandomX specification. Windows x86-64 (needs AES-NI, SSE4.1; AVX2 used when present). Binary: `hartii-rx`.
+
+Build (this machine has the MSVC toolchain as default but no MSVC linker; the GNU toolchain with MinGW gcc works):
+
+```
+cd native
+cargo +stable-x86_64-pc-windows-gnu build --release --offline      # or plain `cargo build --release --offline` where link.exe works
+# optional: RUSTFLAGS="-C target-cpu=native" (not needed: the code uses runtime-selected target_feature functions)
+hartii-rx test                  # official vectors (cache words, dataset items, 5 hashes) on interpreter, JIT, interleaved JIT
+hartii-rx diff --cases 3000     # JIT vs interpreter, all four rounding modes (+ --out FILE for node test/native-diff.mjs FILE)
+hartii-rx bench --full --per-core
+hartii-rx tune jit | tune threads
+hartii-rx mine --pool host:port --wallet <addr> [--threads auto|N] [--reserve-cores 1] [--priority below] [--light] [--diff D] [--minutes M]
+```
+From the JS CLI: `node src/cli.mjs bench|test|mine --engine native ...` runs the binary (path from `--native-path`, `HARTII_RX_NATIVE`, or `native/target/release/`). If it is not built, or `--tls` is given (the native build is plain TCP only), the CLI falls back to the wasm engine.
+
+How it works:
+- Argon2d cache fill with AVX2 BlaMka (0.4 s, was 2.7 s in wasm), AES-NI generators (4 independent lanes per round, so the AES units stay busy; 15 GB/s fill, 31 GB/s hash).
+- SuperscalarHash programs are JIT-compiled to x86-64 once per seed; a function builds a whole range of dataset items. Full 2.18 GB dataset in about 7 s on 10 threads (wasm: 26-37 s).
+- RandomX VM: one x86-64 JIT. Registers: r0-r7 in r8-r15, f/e/a in xmm0-xmm11, scratchpad base in rbx, FP rounding through MXCSR (CFROUND writes it), dataset line prefetched one iteration ahead. A reference interpreter (same decoder) is the oracle for the JIT.
+- Threads pinned per logical CPU, performance cores first (GetLogicalProcessorInformationEx efficiency class), then E cores, then SMT siblings. Counters are one cache line each (no false sharing). A governor parks the last E-core workers if the hashrate sags for three windows and probes them again later, keeping a change only if it pays (hysteresis).
+- Large pages: tried for the dataset (and optionally the scratchpad, `--large-scratch`) with SeLockMemoryPrivilege, fallback to 4 KiB pages. To enable on Windows: run `secpol.msc` > Local Policies > User Rights Assignment > "Lock pages in memory" > add your user, sign out and in. Not enabled on the test machine, so the large-page gain was not measured.
+
+### Where self-modifying (patched) code is used, and where it is not
+
+Used: each worker owns one 64 KiB code buffer. The prologue (saves callee-saved registers and xmm6-15, loads the context, sets MXCSR) and the epilogues are written once. For every RandomX program only the region at offset 1024 (loop head, the 256-instruction body with immediates, displacements and CBRANCH targets, loop tail) is rewritten in place; the prologue jumps into it. W^X: the pages are RW while patching and RX while executing (two VirtualProtect calls per program) and FlushInstructionCache follows each patch. Measured RWX versus W^X flips: no measurable difference (below the noise), so W^X stays on; `--rwx` keeps the buffer RWX.
+Why: programs change every 2048 iterations of a 16384-iteration hash, so a full per-program allocation and prologue is pure overhead; patching the body only keeps the hot code in the same cache lines and branch-predictor slots.
+Not worth it: the SuperscalarHash item builder is generated once per seed, not patched (the seed changes every 2.8 days). The decoder tables, MXCSR value and masks are data in the context, not code, because a patched immediate saves nothing there. Self-modifying code inside the program loop (patching a running iteration) is not done: x86 pipelines flush on writes to code that is in flight.
+
+### Measured on the i7-1255U (2 P + 8 E cores, 12 threads, 15.7 GiB; laptop shared with other work, load about 25 percent)
+
+| What | wasm 0.2.0 (README above) | native 0.1.0 |
+|---|---|---|
+| Argon2d cache fill, 1 thread | 2.7 s | 0.41 to 0.45 s |
+| Dataset build, 10 threads | 26 to 37 s | 7.0 to 7.1 s (item 0.91 us/thread) |
+| Light mode, 1 thread | 4.3 H/s | 38 to 40 H/s |
+| Full mode, 1 thread, P core | 8.7 to 11.6 H/s | 324 and 372 H/s (two runs) |
+| Full mode, 1 thread, E core | not measured | 61 and 69 H/s |
+| **Full mode, 10 threads, 25 to 30 s average** | **63 to 115 H/s** | **978 and 990 H/s** |
+
+About 9 to 15 times the wasm engine. Public XMRig reference (no figure for the i7-1255U was found): i7-12700, 8 P + 4 E cores, 65 W, 5.26 kH/s (https://pool.kryptex.com/device/cpu/Intel/i7-12700, retrieved 2026-12-15) and i7-10870H 5.24 kH/s (https://pool.kryptex.com/device/cpu/Intel/i7-10870h). The 12700 has twice the cores and more cache; the owner's estimate for this laptop is 2 to 3 kH/s (unverified, run `xmrig --bench=1M`), so the native engine is at roughly 33 to 50 percent of XMRig on this machine, not parity. Measured per iteration: 252 ns on a P core against roughly 65 ns on a desktop; the dataset read is the likely cause (4 KiB pages, laptop memory latency; without prefetch the rate halves), and large pages are the first lever to try.
+
+### Technique by technique (single P-core thread unless noted; run-to-run noise about plus or minus 5 percent, so only large effects are trusted)
+
+| Technique | Result |
+|---|---|
+| Dataset prefetch one iteration ahead | keep: without it 168 vs 316 H/s (minus 47 percent) |
+| SuperscalarHash JIT | keep: dataset build 7 s vs 26-37 s (wasm), 3000 items equal the interpreted reference |
+| AVX2 Argon2d | keep: cache fill 0.4 s |
+| Patched buffer, W^X flips versus RWX | tie (plus 0.4 percent): W^X kept |
+| ISWAP_R as three movs versus xchg | xchg measured plus 2.5 percent, within noise; three movs kept (mov elimination, no flags) |
+| CFROUND: skip ldmxcsr when the mode is unchanged | measured minus 7 percent against always-write, within noise; kept as default (correct in the differential test), re-check with a paired benchmark |
+| prefetchnta / prefetcht1 instead of T0 | plus 8.4 / minus 5.1 percent: inconclusive, T0 kept |
+| Large-page scratchpad | not available on this machine (privilege not held), the fallback ran at minus 20 percent (noise or the alignment change): not used by default |
+| Two hashes interleaved per thread (`--ways 2`) | keep as option, off by default: 10 threads 702 vs 979 H/s, because 2 x 2 MiB scratchpads per thread overflow the 12 MiB L3 |
+| Thread count | 10 threads 979 H/s, 9 threads (one reserved core, the default) 879, 11 threads 891: `tune threads` writes `hartii-rx.tune` (threads, ways) which `--threads auto` reads |
+| Governor, P-core-first pinning, per-thread counters on their own cache line | implemented and tested (unit tests for the governor); gains not isolated, no benchmark budget left |
+
+### Correctness gates (all exit 0)
+
+`hartii-rx test`: 7 reciprocal vectors, 3 cache words, 4 dataset items (JIT, interpreted, and from the filled 2 GiB dataset), 3000 JIT-versus-reference items, all 5 official hash vectors on the interpreter (light mode), the JIT (W^X and RWX) and the interleaved JIT, 150 interleaved pairs equal to single hashes. `hartii-rx diff`: 3000 programs x 4 rounding modes (JIT equals interpreter) and 1000 programs x 4 modes for four code-generation variants, and 96 plus 64 of those cases re-run on the slow BigInt reference VM (`test/native-diff.mjs`). `test/native-e2e.mjs`: native miner against the JS mock pool, every share re-hashed by the wasm engine (8 of 8 accepted, light mode). The full-mode e2e was not run (load constraints). No real pool or wallet was used.
+
+Not done: TLS (needs SChannel or a crate), a 1-GB-pages option, AVX-512 Argon2, running the full-mode e2e, a paired A/B benchmark harness to settle the within-noise variants.
+
 ## Expected time per share and earnings
 
 Shares: expected seconds per share = pool difficulty / hashrate. At 12 H/s:

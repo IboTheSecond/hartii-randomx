@@ -69,6 +69,25 @@ fn cmd_test(args: &[String]) -> i32 {
             if key == "test key 000" {
                 for (i, e) in DATASET_ITEMS_000 { t(&format!("filled dataset item {}", i), ds.item(i)[0] == e, &mut fails); }
             }
+            {
+                // interleaved JIT (two hashes per thread): official vectors, then 150 pairs against the single-hash JIT
+                let mut v2 = Vm2::new(ds.ptr(), true, jit::Opts::default(), false).unwrap();
+                let vs: Vec<_> = HASH_VECTORS.iter().filter(|v| v.key == key).collect();
+                for w in 0..vs.len() {
+                    let (x, y) = (&vs[w], &vs[(w + 1) % vs.len()]);
+                    let (ix, iy) = (input_of(x), input_of(y));
+                    let o = v2.hash2([&ix, &iy]);
+                    t(&format!("hash2 [{}, {}] interleaved", x.name, y.name), hex(&o[0]) == x.hash && hex(&o[1]) == y.hash, &mut fails);
+                }
+                let mut v1 = Vm::new(Engine::Jit, Some(ds.ptr()), None, true).unwrap();
+                let mut bad = 0;
+                for i in 0..150 {
+                    let (p, q) = (format!("pair-a-{}", i), format!("pair-b-{}-xx", i));
+                    let o = v2.hash2([p.as_bytes(), q.as_bytes()]);
+                    if o[0] != v1.hash(p.as_bytes()) || o[1] != v1.hash(q.as_bytes()) { bad += 1; }
+                }
+                t("150 interleaved pairs == single-hash JIT", bad == 0, &mut fails);
+            }
             for wx in [true, false] {
                 for v in HASH_VECTORS.iter().filter(|v| v.key == key) {
                     let input = input_of(v);
@@ -101,7 +120,7 @@ impl Args {
         while i < argv.len() {
             let a = &argv[i];
             if let Some(k) = a.strip_prefix("--") {
-                if ["tls", "full", "light", "solo", "no-large-pages", "rwx", "interp-only", "per-core"].contains(&k) {
+                if ["tls", "full", "light", "solo", "no-large-pages", "rwx", "interp-only", "per-core", "no-pin", "no-swap-movs", "no-mxcsr-skip", "large-scratch"].contains(&k) {
                     kv.insert(k.to_string(), "1".into());
                 } else {
                     i += 1;
@@ -119,9 +138,29 @@ impl Args {
     fn get(&self, k: &str) -> Option<&String> { self.kv.get(k) }
 }
 
+fn tune_file_threads() -> Option<usize> {
+    let s = std::fs::read_to_string("hartii-rx.tune").ok()?;
+    s.lines().find_map(|l| l.strip_prefix("threads=")?.trim().parse().ok())
+}
+
+fn tune_file_ways() -> Option<usize> {
+    let s = std::fs::read_to_string("hartii-rx.tune").ok()?;
+    s.lines().find_map(|l| l.strip_prefix("ways=")?.trim().parse().ok())
+}
+
 fn miner_cfg(a: &Args) -> miner::Config {
     let order = miner::cpu_order();
-    let threads = a.num("threads").unwrap_or_else(miner::physical_cores).max(1);
+    let logical = order.len().max(1);
+    let phys = miner::physical_cores();
+    let reserve = a.num("reserve-cores").unwrap_or(1);
+    let auto = || -> usize {
+        let cap = logical.saturating_sub(reserve).max(1);
+        match tune_file_threads() { Some(t) => t.min(cap), None => phys.saturating_sub(reserve).max(1) }
+    };
+    let threads = match a.get("threads").map(|s| s.as_str()) {
+        None | Some("auto") => auto(),
+        Some(n) => n.parse().unwrap_or(1).max(1),
+    };
     let cpus: Vec<usize> = if let Some(l) = a.get("cpus") {
         l.split(',').filter_map(|x| x.trim().parse().ok()).collect()
     } else if a.has("no-pin") {
@@ -129,7 +168,121 @@ fn miner_cfg(a: &Args) -> miner::Config {
     } else {
         order.iter().cloned().cycle().take(threads).collect()
     };
-    miner::Config { threads, light: a.has("light"), large_pages: !a.has("no-large-pages"), wx: !a.has("rwx"), cpus }
+    let below = a.get("priority").map_or(false, |p| p == "below");
+    if below { mem::set_process_below_normal(); }
+    let d = jit::Opts::default();
+    let opts = jit::Opts {
+        swap_movs: !a.has("no-swap-movs") && d.swap_movs,
+        mxcsr_skip: !a.has("no-mxcsr-skip") && d.mxcsr_skip,
+        prefetch: a.num("prefetch").map_or(d.prefetch, |p| p as u8),
+    };
+    miner::Config { ways: a.num("ways").or_else(tune_file_ways).unwrap_or(1).clamp(1, 2), opts, below_normal: below, large_scratch: a.has("large-scratch"), threads, light: a.has("light"), large_pages: !a.has("no-large-pages"), wx: !a.has("rwx"), cpus }
+}
+
+/// Hash with `cfg` on a prebuilt dataset for `secs` seconds after a short warm-up; returns H/s.
+fn measure(cfg: &miner::Config, cache: &Arc<Cache>, ds: &Arc<Dataset>, key: &[u8], warm: f64, secs: f64) -> f64 {
+    use std::time::{Duration, Instant};
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut m = miner::Miner::new(cfg.clone(), tx, Box::new(|_| {}));
+    m.attach_prebuilt(cache.clone(), ds.clone(), key);
+    m.set_job(miner::Job { id: "bench".into(), blob: vec![0u8; 76], target: 0 });
+    std::thread::sleep(Duration::from_secs_f64(warm));
+    let h = m.total_hashes();
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_secs_f64(secs));
+    let r = (m.total_hashes() - h) as f64 / t.elapsed().as_secs_f64();
+    m.stop();
+    r
+}
+
+/// Micro-benchmarks that pick JIT variants and thread counts. `tune jit` or `tune threads`.
+fn cmd_tune(a: &Args, what: &str) -> i32 {
+    let mut cfg = miner_cfg(a);
+    let key = b"tune key";
+    let cache = Arc::new(Cache::new(key, false).unwrap());
+    let ds = Arc::new(Dataset::new(cfg.large_pages).unwrap());
+    let t0 = std::time::Instant::now();
+    let all: Vec<usize> = (0..miner::cpu_order().len().max(1)).collect();
+    ds.build(&cache, all.len(), &miner::cpu_order());
+    println!("dataset built in {:.1} s ({} pages)", t0.elapsed().as_secs_f64(), if ds.mem.large { "large" } else { "4 KiB" });
+    let order = miner::cpu_order();
+    if what == "jit" {
+        cfg.threads = 1;
+        cfg.cpus = vec![order[0]];
+        let secs = a.num("seconds").unwrap_or(2) as f64;
+        let base = cfg.clone();
+        let mut rows: Vec<(String, f64)> = vec![];
+        let d = jit::Opts::default();
+        let variants: Vec<(String, miner::Config)> = {
+            let mut v = vec![("default (swap=3 movs, mxcsr skip, prefetch T0, W^X)".to_string(), base.clone())];
+            let mut c = base.clone(); c.opts.swap_movs = false; v.push(("ISWAP_R as xchg".into(), c));
+            let mut c = base.clone(); c.opts.mxcsr_skip = false; v.push(("CFROUND always ldmxcsr".into(), c));
+            for (p, n) in [(0u8, "no dataset prefetch"), (2, "prefetchnta"), (3, "prefetcht1")] { let mut c = base.clone(); c.opts.prefetch = p; v.push((n.into(), c)); }
+            let mut c = base.clone(); c.wx = false; v.push(("RWX buffer (no W^X flips)".into(), c));
+            let mut c = base.clone(); c.large_scratch = true; v.push(("large-page scratchpad (falls back to 4 KiB without the privilege)".into(), c));
+            let mut c = base.clone(); c.ways = 2; v.push(("2 hashes interleaved per thread".into(), c));
+            v
+        };
+        let _ = d;
+        // two passes, interleaved, to average out drift
+        for pass in 0..2 {
+            for (i, (n, c)) in variants.iter().enumerate() {
+                let hr = measure(c, &cache, &ds, key, 0.5, secs);
+                if pass == 0 { rows.push((n.clone(), hr)); } else { rows[i].1 = (rows[i].1 + hr) / 2.0; }
+            }
+        }
+        // per-iteration cost vs fixed per-hash cost (single thread on the first P-core)
+        {
+            mem::pin_current_thread(order[0]);
+            let mut vm = Vm::new(Engine::Jit, Some(ds.ptr()), None, true).unwrap();
+            let time = |vm: &mut Vm, it: u32, n: u32| -> f64 {
+                vm.iterations = it;
+                vm.hash(b"x");
+                let t = std::time::Instant::now();
+                for _ in 0..n { vm.hash(b"x"); }
+                t.elapsed().as_secs_f64() / n as f64
+            };
+            let t_full = time(&mut vm, 2048, 40);
+            let t_quarter = time(&mut vm, 512, 80);
+            let per_iter = (t_full - t_quarter) / (1536.0 * 8.0);
+            let fixed = t_full - per_iter * 2048.0 * 8.0;
+            println!("hash {:.3} ms = fixed {:.3} ms (AES fill+hash, blake2b, decode/patch, W^X) + 16384 iterations x {:.1} ns", t_full * 1e3, fixed * 1e3, per_iter * 1e9);
+            let mut sp = vec![0u8; SCRATCH_BYTES];
+            let mut st = [1u8; 64];
+            let t = std::time::Instant::now();
+            for _ in 0..50 { aes::fill_aes_1rx4(&mut st, &mut sp); }
+            let fill = t.elapsed().as_secs_f64() / 50.0;
+            let mut o = [0u8; 64];
+            let t = std::time::Instant::now();
+            for _ in 0..50 { aes::hash_aes_1rx4(&sp, &mut o); }
+            let hsh = t.elapsed().as_secs_f64() / 50.0;
+            println!("AES scratchpad fill {:.3} ms ({:.1} GB/s), AES hash {:.3} ms ({:.1} GB/s)", fill * 1e3, 2.097152e-3 / fill, hsh * 1e3, 2.097152e-3 / hsh);
+        }
+        let b = rows[0].1;
+        for (n, h) in &rows { println!("{:<58} {:>8.2} H/s  ({:+.1}% vs default)", n, h, (h / b - 1.0) * 100.0); }
+    } else {
+        let phys = miner::physical_cores();
+        let reserve = a.num("reserve-cores").unwrap_or(1);
+        let logical = order.len();
+        let secs = a.num("seconds").unwrap_or(4) as f64;
+        let mut cands = vec![phys.saturating_sub(reserve).max(1), phys, logical.saturating_sub(reserve).max(1)];
+        cands.sort(); cands.dedup();
+        let mut best = (0usize, 1usize, 0.0f64);
+        for c in cands {
+            for ways in [1usize, 2] {
+                let mut cc = cfg.clone();
+                cc.threads = c;
+                cc.ways = ways;
+                cc.cpus = order.iter().cloned().cycle().take(c).collect();
+                let hr = measure(&cc, &cache, &ds, key, 1.5, secs);
+                println!("{} threads x {} way: {:.1} H/s", c, ways, hr);
+                if hr > best.2 * 1.02 { best = (c, ways, hr); }
+            }
+        }
+        println!("best: {} threads x {} way ({:.1} H/s) -> written to hartii-rx.tune", best.0, best.1, best.2);
+        let _ = std::fs::write("hartii-rx.tune", format!("threads={}\nways={}\n", best.0, best.1));
+    }
+    0
 }
 
 fn fmt_hr(x: f64) -> String { if x >= 100.0 { format!("{:.0}", x) } else { format!("{:.2}", x) } }
@@ -250,6 +403,7 @@ fn cmd_mine(a: &Args) -> i32 {
     let mut last_status = Instant::now();
     let mut last_keep = Instant::now();
     let mut last_hashes = (0u64, Instant::now());
+    let mut gov = miner::Governor::new(cfg.threads);
     loop {
         match ev_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(stratum::Event::Job(j)) => {
@@ -281,6 +435,10 @@ fn cmd_mine(a: &Args) -> i32 {
             let hr = (h - last_hashes.0) as f64 / (now - last_hashes.1).as_secs_f64();
             last_hashes = (h, now);
             last_status = now;
+            if !a.has("no-governor") {
+                let want = gov.update(hr);
+                if want != m.active() { log(&format!("governor: {} active workers (hashrate window {} H/s)", want, fmt_hr(hr))); m.set_active(want); }
+            }
             let eta = if hr > 0.0 && diff > 0.0 { format!(" | ~{} s/share expected at diff {}", fmt_hr(diff / hr), fmt_hr(diff)) } else { String::new() };
             log(&format!("{} H/s | shares {} ok / {} rejected{}", fmt_hr(hr), acc, rej, eta));
         }
@@ -301,6 +459,7 @@ fn main() {
         "diff" => diff::cmd_diff(&argv[1..]),
         "bench" => cmd_bench(&a),
         "mine" => cmd_mine(&a),
+        "tune" => cmd_tune(&a, argv.get(1).map(|s| s.as_str()).unwrap_or("jit")),
         _ => {
             println!("hartii-rx 0.1.0 (native RandomX rx/0, x86-64 JIT)\n  hartii-rx test [--interp-only]\n  hartii-rx diff [--cases N] [--js-cases N] [--iters N] [--out FILE]\n  hartii-rx bench [--full] [--threads N] [--seconds S] [--per-core] [--light]\n  hartii-rx mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--diff D] [--light] [--worker NAME]\n  flags: --cpus 0,2,4 (explicit pinning) --no-pin --no-large-pages --rwx (keep JIT buffer RWX instead of W^X)");
             0

@@ -139,6 +139,20 @@ pub fn pin_current_thread(cpu: usize) -> bool {
     }
 }
 
+pub fn set_thread_below_normal() {
+    #[cfg(windows)]
+    unsafe {
+        sys::SetThreadPriority(sys::GetCurrentThread(), -1);
+    }
+}
+
+pub fn set_process_below_normal() {
+    #[cfg(windows)]
+    unsafe {
+        sys::SetPriorityClass(sys::GetCurrentProcess(), 0x4000);
+    }
+}
+
 pub fn set_thread_affinity_mask(mask: usize) -> bool {
     #[cfg(windows)]
     unsafe {
