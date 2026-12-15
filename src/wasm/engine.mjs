@@ -29,7 +29,7 @@ export class WasmVM {
     dec.maskI = new Int32Array(256); dec.aux = new Int32Array(256);
     this.dec = dec;
     this.imports = { env: { mem, vaddR: rt.vaddR, vsubR: rt.vsubR, vmulR: rt.vmulR, vdivR: rt.vdivR, vsqrtR: rt.vsqrtR, ssItem: ssItem || (() => { throw new Error('no dataset generator'); }) } };
-    this.stats = { compile: 0, run: 0, other: 0, hashes: 0 };
+    this.stats = { prep: 0, run: 0, aes: 0, blake: 0, hashes: 0 }; // milliseconds per phase (cumulative)
   }
 
   runProgram() {
@@ -58,7 +58,7 @@ export class WasmVM {
       rt.execProgram(ctx, this.spad, this.dsb, this.iterations);
     }
     const t2 = performance.now();
-    this.stats.compile += t1 - t0; this.stats.run += t2 - t1;
+    this.stats.prep += t1 - t0; this.stats.run += t2 - t1;
   }
 
   // Interpreter bytecode: 16 bytes per instruction, see rt_vm.mjs.
@@ -66,44 +66,50 @@ export class WasmVM {
     const { op, dstI, srcI, maskI, aux, M } = this.dec, i32 = this.i32, ctx = this.ctx;
     const D = (ctx + C_DEC) >> 2;
     for (let i = 0; i < 256; i++) {
-      let o = op[i]; if (process.env.HZ_NOCFR && o === 27) o = 29;
-      let dst = 0, src = 0, mask = 0;
+      const o = op[i];
+      let dst = ctx, src = ctx, mask = 0;
       if (o >= 17 && o <= 25) {
-        dst = 64 + 8 * dstI[i];
-        if (o === 18 || o === 20 || o === 23) src = 64 + 8 * srcI[i];
-        else if (o === 19 || o === 21 || o === 24) { src = 4 * srcI[i]; mask = maskI[i]; }
+        dst = ctx + 64 + 8 * dstI[i];
+        if (o === 18 || o === 20 || o === 23) src = ctx + 64 + 8 * srcI[i];
+        else if (o === 19 || o === 21 || o === 24) { src = ctx + 4 * srcI[i]; mask = maskI[i]; }
       } else {
-        dst = 4 * dstI[i];
+        dst = ctx + 4 * dstI[i];
         const s = srcI[i];
-        src = s < 16 ? 4 * s : s === ZERO ? C_ZERO : C_DEC + 16 * i + 8;
+        src = ctx + (s < 16 ? 4 * s : s === ZERO ? C_ZERO : C_DEC + 24 * i + 16);
         if (o === 0) mask = aux[i];
         else if (o === 1 || o === 3 || o === 5 || o === 7 || o === 9 || o === 13 || o === 28) mask = maskI[i];
-        else if (o === 26) { mask = maskI[i]; src = aux[i] + 1; }
+        else if (o === 26) { mask = maskI[i]; src = ctx + C_DEC + 24 * (aux[i] + 1); }
       }
-      const q = D + 4 * i;
-      i32[q] = o | (dst << 8) | (src << 16); i32[q + 1] = mask; i32[q + 2] = M[IMM + 2 * i]; i32[q + 3] = M[IMM + 2 * i + 1];
+      const q = D + 6 * i;
+      i32[q] = o; i32[q + 1] = dst; i32[q + 2] = src; i32[q + 3] = mask; i32[q + 4] = M[IMM + 2 * i]; i32[q + 5] = M[IMM + 2 * i + 1];
     }
-    i32[D + 1024] = 30;
+    i32[D + 6 * 256] = 30;
     const m = (ctx + C_MISC) >> 2;
     i32[m + 8] = 8 * rr[0]; i32[m + 9] = 8 * rr[1]; i32[m + 10] = 8 * rr[2]; i32[m + 11] = 8 * rr[3];
   }
 
   /** Hash `input` (Uint8Array, up to 4096 bytes); returns Uint8Array(32). */
   hash(input) {
-    const { rt, u8, i32, ctx } = this;
+    const { rt, u8, i32, ctx, stats } = this;
     const scr = ctx + C_BLAKE, st = ctx + C_STATE;
     u8.set(input, ctx + C_INPUT);
+    let t = performance.now();
     rt.blake2b(ctx + C_INPUT, input.length, st, 64, scr);
+    let t2 = performance.now(); stats.blake += t2 - t; t = t2;
     rt.aesFill1R(st, this.spad, 2097152);
+    t2 = performance.now(); stats.aes += t2 - t; t = t2;
     i32[(ctx + C_MISC) >> 2] = 0; // fprc
     for (let chain = 0; chain < PROGRAM_COUNT; chain++) {
       rt.aesFill4R(st, ctx + C_PROG, 2176);
       this.runProgram();
       if (chain < PROGRAM_COUNT - 1) rt.blake2b(ctx + C_REGS, 256, st, 64, scr);
     }
+    t = performance.now();
     rt.aesHash1R(this.spad, 2097152, ctx + C_A);
+    t2 = performance.now(); stats.aes += t2 - t; t = t2;
     rt.blake2b(ctx + C_REGS, 256, ctx + C_OUT, 32, scr);
-    this.stats.hashes++;
+    stats.blake += performance.now() - t;
+    stats.hashes++;
     return u8.slice(ctx + C_OUT, ctx + C_OUT + 32);
   }
 }

@@ -5,8 +5,10 @@ import { createLightHasher, fillCache, makeCache, CACHE_WORDS, RandomXVM } from 
 import { initDatasetItem } from './engine/superscalar.mjs';
 import { HASH_VECTORS, CACHE_WORDS_000, DATASET_ITEMS_000 } from './vectors.mjs';
 import { hexToBytes, bytesToHex, parseTarget, secondsPerShare } from './net/protocol.mjs';
+import { wasmSupported } from './wasm/runtime.mjs';
+import { wasmSelfCheck } from './wasm/selfcheck.mjs';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const enc = new TextEncoder();
 
 function parseArgs(argv) {
@@ -15,13 +17,68 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
-      if (['tls', 'full', 'light', 'skip-fill'].includes(k)) o[k] = true; else o[k] = argv[++i];
+      if (['tls', 'full', 'light', 'skip-fill', 'no-selfcheck', 'solo'].includes(k)) o[k] = true; else o[k] = argv[++i];
     } else o._.push(a);
   }
   return o;
 }
 const defaultThreads = () => Math.max(1, os.cpus().length - 2);
 const fmt = (x) => (x >= 100 ? x.toFixed(0) : x.toFixed(2));
+
+/** 'wasm' or 'js'. Auto: wasm when supported and its startup self-check passes, else js. */
+function resolveEngine(o, quiet) {
+  if (o.engine === 'js') return 'js';
+  if (o.engine && o.engine !== 'wasm') { console.error('--engine must be js or wasm'); process.exit(2); }
+  if (!wasmSupported()) {
+    if (o.engine === 'wasm') { console.error('wasm engine needs WebAssembly SIMD, shared memory and bulk memory (Node 20+).'); process.exit(2); }
+    return 'js';
+  }
+  if (o.engine === 'wasm' && o['no-selfcheck']) return 'wasm';
+  const r = wasmSelfCheck();
+  if (!quiet) console.log(r.ok ? `wasm engine self-check passed (official vectors, ${(r.ms / 1000).toFixed(1)} s)` : `wasm engine self-check FAILED (${r.reason}); using the js engine`);
+  if (!r.ok && o.engine === 'wasm') process.exit(1);
+  return r.ok ? 'wasm' : 'js';
+}
+
+async function cmdTestWasm(o) {
+  const { WasmEngine, createMemory, memoryPlan } = await import('./wasm/api.mjs');
+  const full = !!o.full;
+  let fails = 0;
+  const check = (ok, what) => { if (!ok) fails++; console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`); };
+  const keys = [...new Set(HASH_VECTORS.map((v) => v.key))];
+  let eng, miner = null;
+  if (full) {
+    const { Miner } = await import('./node/miner.mjs');
+    miner = new Miner({ threads: Number(o.threads) || defaultThreads(), mode: 'full', engine: 'wasm', extraContexts: 1 });
+    miner.on('status', (s) => console.log(s));
+    eng = miner.mainEngine();
+  } else {
+    const plan = memoryPlan(1, false);
+    eng = new WasmEngine(createMemory(plan), plan, 0);
+  }
+  for (const key of keys) {
+    const kb = enc.encode(key);
+    const t = Date.now();
+    if (full) await miner.setSeed(bytesToHex(kb)); else eng.fillCache(kb);
+    console.log(`wasm cache${full ? ' + dataset' : ''} for "${key}" built in ${((Date.now() - t) / 1000).toFixed(1)} s`);
+    eng.prepareSeed(kb);
+    if (key === 'test key 000') {
+      const u = new BigUint64Array(eng.mem.buffer, eng.plan.cacheBase, eng.cacheWords / 2);
+      for (const [idx, exp] of CACHE_WORDS_000) check(u[idx] === exp, 'cache word ' + idx);
+      for (const [item, exp] of DATASET_ITEMS_000) { const it = eng.datasetItem(item); check(((BigInt(it[1] >>> 0) << 32n) | BigInt(it[0] >>> 0)) === exp, 'dataset item ' + item); }
+      if (full) { const d = eng.datasetView(); for (const [item, exp] of DATASET_ITEMS_000) check(((BigInt(d[item * 16 + 1] >>> 0) << 32n) | BigInt(d[item * 16] >>> 0)) === exp, 'filled dataset item ' + item); }
+    }
+    const vm = eng.hasher();
+    for (const v of HASH_VECTORS.filter((x) => x.key === key)) {
+      const input = v.inputHex ? hexToBytes(v.inputHex) : enc.encode(v.input);
+      const t1 = Date.now(); const got = bytesToHex(vm.hash(input));
+      check(got === v.hash, `hash ${v.name} (${full ? 'full' : 'light'} mode, ${Date.now() - t1} ms)${got === v.hash ? '' : ' got ' + got}`);
+    }
+  }
+  if (miner) { await miner.terminate(); }
+  console.log(fails ? `${fails} FAILED` : 'all vectors pass (wasm engine)');
+  process.exitCode = fails ? 1 : 0;
+}
 
 function cmdTest() {
   let fails = 0;
@@ -60,6 +117,9 @@ function cmdTest() {
 }
 
 async function cmdBench(o) {
+  const engine = resolveEngine(o);
+  if (engine === 'wasm') return cmdBenchWasm(o);
+  console.log('engine: js (pure JavaScript reference engine)');
   const threads = Number(o.threads) || defaultThreads();
   console.log(`hartii-randomx ${VERSION} bench, node ${process.version}, ${os.cpus()[0].model.trim()}, ${os.cpus().length} threads, ${(os.totalmem() / 2 ** 30).toFixed(1)} GiB RAM`);
   let t = Date.now();
@@ -96,6 +156,61 @@ async function cmdBench(o) {
   } else console.log('add --full to build the 2 GiB dataset and measure multi-thread full-mode H/s (takes minutes)');
 }
 
+async function cmdBenchWasm(o) {
+  const { WasmEngine, createMemory, memoryPlan } = await import('./wasm/api.mjs');
+  const threads = Number(o.threads) || defaultThreads();
+  console.log(`hartii-randomx ${VERSION} bench (wasm engine), node ${process.version}, ${os.cpus()[0].model.trim()}, ${os.cpus().length} threads, ${(os.totalmem() / 2 ** 30).toFixed(1)} GiB RAM`);
+  const key = enc.encode('bench key');
+  const plan = memoryPlan(1, false);
+  const eng = new WasmEngine(createMemory(plan), plan, 0);
+  let t = Date.now();
+  eng.fillCache(key);
+  console.log(`Argon2d cache fill (1 thread): ${((Date.now() - t) / 1000).toFixed(2)} s`);
+  t = Date.now();
+  eng.prepareSeed(key);
+  console.log(`SuperscalarHash programs generated and compiled: ${Date.now() - t} ms`);
+  const spad = plan.threadBase(0) + 0x10000;
+  eng.ss.fill(0, 32768, spad); // warm up (tier-up)
+  eng.ss.fill(0, 32768, spad);
+  t = process.hrtime.bigint();
+  const R = 8;
+  for (let i = 0; i < R; i++) eng.ss.fill(1000 * i, 1000 * i + 32768, spad);
+  const us = Number(process.hrtime.bigint() - t) / (R * 32768) / 1000;
+  console.log(`dataset item: ${us.toFixed(2)} us/item/thread -> full dataset (34078718 items) ~ ${(34078718 * us / 1e6 / threads).toFixed(0)} s on ${threads} threads`);
+  const vm = eng.hasher();
+  const input = enc.encode('bench');
+  vm.hash(input); vm.hash(input);
+  for (const k in vm.stats) vm.stats[k] = 0;
+  t = Date.now(); let n = 0;
+  while (Date.now() - t < 8000) { vm.hash(input); n++; }
+  const el = Date.now() - t;
+  console.log(`light mode (cache only), 1 thread: ${(n * 1000 / el).toFixed(2)} H/s`);
+  console.log(`  per hash: programs ${(vm.stats.run / n).toFixed(1)} ms (VM, including dataset items in light mode), decode ${(vm.stats.prep / n).toFixed(2)} ms, AES ${(vm.stats.aes / n).toFixed(2)} ms, blake2b ${(vm.stats.blake / n).toFixed(2)} ms`);
+  if (o.full) {
+    const { Miner } = await import('./node/miner.mjs');
+    const m = new Miner({ threads, mode: 'full', engine: 'wasm', skipFill: !!o['skip-fill'] });
+    m.on('status', (s) => console.log(s));
+    const tb = Date.now();
+    await m.setSeed(bytesToHex(key));
+    console.log(`cache + dataset ready in ${((Date.now() - tb) / 1000).toFixed(1)} s`);
+    m.setJob({ jobId: 'bench', blob: '00'.repeat(76), target: '00000001' });
+    const secs = Number(o.seconds) || 30;
+    await new Promise((r) => setTimeout(r, (Number(o.warmup) || 8) * 1000));
+    let sum = 0, k = 0;
+    for (let i = 0; i < secs / 5; i++) { await new Promise((r) => setTimeout(r, 5000)); sum += m.hashrate(); k++; console.log(`full mode, ${threads} threads: ${fmt(m.hashrate())} H/s`); }
+    console.log(`full mode average: ${fmt(sum / k)} H/s (${threads} threads)`);
+    if (o.solo) {
+      m.stop(); await new Promise((r) => setTimeout(r, 1000));
+      m.workers[0].postMessage({ type: 'job', jobId: 'solo', blobHex: '00'.repeat(76), target: { hi: 0, lo: 1 }, nonceStart: 0, step: 1 });
+      await new Promise((r) => setTimeout(r, 6000));
+      let s2 = 0, k2 = 0;
+      for (let i = 0; i < 4; i++) { await new Promise((r) => setTimeout(r, 5000)); s2 += m.rates[0]; k2++; }
+      console.log(`full mode, 1 thread alone: ${fmt(s2 / k2)} H/s`);
+    }
+    m.stop(); await m.terminate();
+  } else console.log('add --full to build the 2 GiB dataset and measure multi-thread full-mode H/s');
+}
+
 async function cmdMine(o) {
   const wallet = o.wallet;
   if (!wallet) { console.error('mine needs --wallet <your Monero address>. Nothing was started.'); process.exit(2); }
@@ -105,17 +220,18 @@ async function cmdMine(o) {
   const port = Number(portStr);
   const threads = Number(o.threads) || defaultThreads();
   const mode = o.light ? 'light' : 'full';
+  const engine = resolveEngine(o);
   const minutes = Number(o.minutes) || 0;
   const login = o.diff ? `${wallet}+${o.diff}` : wallet;
   const { MiningSession } = await import('./node/session.mjs');
-  const session = new MiningSession({ host, port, login, pass: o.worker || 'hartii', useTls: !!o.tls, threads, mode });
+  const session = new MiningSession({ host, port, login, pass: o.worker || 'hartii', useTls: !!o.tls, threads, mode, engine });
   const started = Date.now();
   const log = (s) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${s}`);
   session.on('log', log);
   session.on('accepted', () => log(`share ACCEPTED (${session.accepted} accepted / ${session.rejected} rejected)`));
   session.on('rejected', (i) => log(`share REJECTED ${i.error || JSON.stringify(i.res)}`));
   session.on('disconnected', () => { log('pool connection lost, exiting'); process.exit(1); });
-  log(`hartii-randomx ${VERSION}: ${mode} mode, ${threads} threads, pool ${host}:${port}${o.diff ? ' (fixed diff ' + o.diff + ')' : ''}`);
+  log(`hartii-randomx ${VERSION}: ${engine} engine, ${mode} mode, ${threads} threads, pool ${host}:${port}${o.diff ? ' (fixed diff ' + o.diff + ')' : ''}`);
   await session.start();
   log('logged in');
   if (host.includes('supportxmr')) log(`pool stats: https://supportxmr.com/api/miner/${wallet}/stats  (dashboard: https://www.supportxmr.com/#/dashboard , paste your address)`);
@@ -131,7 +247,7 @@ async function cmdMine(o) {
 
 const o = parseArgs(process.argv.slice(2));
 const cmd = o._[0];
-if (cmd === 'test') cmdTest();
+if (cmd === 'test') { if (o.engine === 'js') cmdTest(); else if (o.engine === 'wasm' || wasmSupported()) await cmdTestWasm(o); else cmdTest(); }
 else if (cmd === 'bench') await cmdBench(o);
 else if (cmd === 'mine') await cmdMine(o);
-else console.log(`hartii-randomx ${VERSION}\n  node src/cli.mjs test\n  node src/cli.mjs bench [--full] [--threads N] [--seconds S]\n  node src/cli.mjs mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--light] [--diff D] [--tls]`);
+else console.log(`hartii-randomx ${VERSION}\n  node src/cli.mjs test [--engine js|wasm] [--full]\n  node src/cli.mjs bench [--engine js|wasm] [--full] [--threads N] [--seconds S] [--solo]\n  node src/cli.mjs mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--engine js|wasm] [--light] [--diff D] [--tls]`);

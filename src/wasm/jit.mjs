@@ -108,7 +108,7 @@ function emitBody(w, dec, rr, light) {
 
   for (let i = 0; i < 256; i++) {
     if (loopStart[i]) w.loop();
-    const d = dstI[i] >> 1; let o = op[i]; if (process.env.HZ_NOFP && o >= 17 && o <= 25) o = 99; if (process.env.HZ_NOBR && o === 26) o = 99; if (process.env.HZ_NOMEM && (o===1||o===3||o===5||o===7||o===9||o===13||o===28)) o = 99;
+    const d = dstI[i] >> 1, o = op[i];
     switch (o) {
       case 0: { // IADD_RS
         const sh = aux[i];
@@ -175,7 +175,7 @@ function emitBody(w, dec, rr, light) {
         w.op('i32.wrap_i64').i32c(maskI[i]).op('i32.and').op('i32.eqz').br_if(0).end();
         break;
       }
-      case 27: { if (process.env.HZ_NOCFR) break; // CFROUND
+      case 27: { // CFROUND
         w.get(R(srcI[i] >> 1)).i64c(M[IMM + 2 * i]).op('i64.rotr').op('i32.wrap_i64').i32c(3).op('i32.and').set(FPRC); break;
       }
       case 28: { // ISTORE

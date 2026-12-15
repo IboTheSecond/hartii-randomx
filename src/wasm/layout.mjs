@@ -35,3 +35,4 @@ export function memoryPlan(threads, full) {
   const pages = Math.ceil(end / PAGE);
   return { threads, full, threadBase, cacheBase, datasetBase: full ? datasetBase : 0, pages };
 }
+export const C_ARGON = 0x8000;  // 2 KiB scratch for Argon2 block filling

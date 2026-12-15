@@ -3,12 +3,13 @@ import { sxModule } from './asm.mjs';
 import { coreDefs, initTables } from './rt_core.mjs';
 import { fpuDefs } from './rt_fpu.mjs';
 import { vmDefs } from './rt_vm.mjs';
+import { argonDefs } from './rt_argon.mjs';
 import { I32 } from './asm.mjs';
 import { PAGE, memoryPlan } from './layout.mjs';
 
 let runtimeBytes = null;
 export function runtimeModuleBytes() {
-  if (!runtimeBytes) runtimeBytes = sxModule({ memory: { min: 1, max: 65536, shared: true }, imports: [{ n: 'ssItem', name: 'ssItem', params: [I32, I32] }], defs: [...coreDefs(), ...fpuDefs(), ...vmDefs()] });
+  if (!runtimeBytes) runtimeBytes = sxModule({ memory: { min: 1, max: 65536, shared: true }, imports: [{ n: 'ssItem', name: 'ssItem', params: [I32, I32] }], defs: [...coreDefs(), ...fpuDefs(), ...vmDefs(), ...argonDefs()] });
   return runtimeBytes;
 }
 

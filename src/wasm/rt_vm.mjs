@@ -1,6 +1,6 @@
 // Hartii Labs RandomX - WebAssembly bytecode interpreter for one RandomX program (all 2048 iterations per call).
 // Compiled once by V8 (TurboFan after warm-up): no per-program compile cost. Registers live in linear memory.
-// Decoded entry (16 bytes): u8 op, u8 dst, u16 src (byte offsets from ctx), u32 mask/shift, i64 imm.
+// Decoded entry (24 bytes): u32 op, u32 dst address, u32 src address (absolute), u32 mask/shift, i64 imm.
 import { I32, I64, V128 } from './asm.mjs';
 import { C_REGS, C_F, C_E, C_MISC, C_DEC, C_SS } from './layout.mjs';
 
@@ -10,7 +10,7 @@ const ld32 = (p, off = 0) => ['load', 'i32.load', p, off];
 const vconv = (addr, off = 0) => ['f64x2.convert_low_i32x4_s', ['vload64z', addr, off]];
 const lo32 = (x) => ['i32.wrap_i64', x];
 // scratchpad address for memory operands: spad + ((lo32(reg at sp) + imm32) & mask)
-const memAddr = () => ['i32.add', 'spad', ['i32.and', ['i32.add', lo32(ld64('sp')), ld32('ip', 8)], ld32('ip', 4)]];
+const memAddr = () => ['i32.add', 'spad', ['i32.and', ['i32.add', lo32(ld64('sp')), ld32('ip', 16)], ld32('ip', 12)]];
 const MASK_LANE = 0x00ffffffffffffffn;
 
 function fbin(nearest, helper) {
@@ -26,7 +26,7 @@ function fbinM(nearest, helper, masked) {
 }
 
 const HANDLERS = {
-  0: [st64('dp', ['i64.add', ['i64.add', ld64('dp'), ['i64.shl', ld64('sp'), ['i64.extend_i32_u', ld32('ip', 4)]]], ld64('ip', 8)])], // IADD_RS
+  0: [st64('dp', ['i64.add', ['i64.add', ld64('dp'), ['i64.shl', ld64('sp'), ['i64.extend_i32_u', ld32('ip', 12)]]], ld64('ip', 16)])], // IADD_RS
   1: [st64('dp', ['i64.add', ld64('dp'), ld64(memAddr())])],
   2: [st64('dp', ['i64.sub', ld64('dp'), ld64('sp')])],
   3: [st64('dp', ['i64.sub', ld64('dp'), ld64(memAddr())])],
@@ -52,14 +52,14 @@ const HANDLERS = {
   24: fbinM('f64x2.div', 'vdivR', true),
   25: [['vstore', 'dp', ['ifv', V128, ['i32.eqz', 'fprc'], [['f64x2.sqrt', ['vload', 'dp']]], [['call', 'vsqrtR', ['vload', 'dp'], 'fprc']]]]],
   26: [ // CBRANCH
-    ['set', 't0', ['i64.add', ld64('dp'), ld64('ip', 8)]], st64('dp', 't0'),
-    ['if', ['i32.eqz', ['i32.and', lo32('t0'), ld32('ip', 4)]], [
-      ['set', 'ip', ['i32.add', 'ctxDec', ['i32.shl', ['load', 'i32.load16_u', 'ip', 2], 4]]],
+    ['set', 't0', ['i64.add', ld64('dp'), ld64('ip', 16)]], st64('dp', 't0'),
+    ['if', ['i32.eqz', ['i32.and', lo32('t0'), ld32('ip', 12)]], [
+      ['set', 'ip', ld32('ip', 8)],
       ['br', 'next'],
     ]],
   ],
-  27: [['set', 'fprc', ['i32.and', lo32(['i64.rotr', ld64('sp'), ld64('ip', 8)]), 3]]], // CFROUND
-  28: [st64(['i32.add', 'spad', ['i32.and', ['i32.add', lo32(ld64('dp')), ld32('ip', 8)], ld32('ip', 4)]], ld64('sp'))], // ISTORE
+  27: [['set', 'fprc', ['i32.and', lo32(['i64.rotr', ld64('sp'), ld64('ip', 16)]), 3]]], // CFROUND
+  28: [st64(['i32.add', 'spad', ['i32.and', ['i32.add', lo32(ld64('dp')), ld32('ip', 16)], ld32('ip', 12)]], ld64('sp'))], // ISTORE
   29: [], // NOP
   30: [['br', 'iterdone']], // END sentinel
 };
@@ -69,7 +69,7 @@ function dispatch() {
   let nodes = [['br_table', 'op', Array.from({ length: 31 }, (_, k) => 'h' + k), 'h29']];
   for (let k = 0; k <= 30; k++) {
     const code = HANDLERS[k] || [];
-    nodes = [['block', 'h' + k, nodes], ...code, ...(k === 30 ? [] : [['set', 'ip', ['i32.add', 'ip', 16]], ['br', 'next']])];
+    nodes = [['block', 'h' + k, nodes], ...code, ...(k === 30 ? [] : [['set', 'ip', ['i32.add', 'ip', 24]], ['br', 'next']])];
   }
   return nodes;
 }
@@ -101,9 +101,9 @@ export function vmDefs() {
     ...[0, 1, 2, 3].map((k) => ['vstore', 'ctx', ['v128.or', ['v128.and', vconv('ta', 32 + 8 * k), 'eAnd'], 'eOr'], C_E + 16 * k]),
     ['set', 'ip', 'ctxDec'],
     ['block', 'iterdone', [['loop', 'next', [
-      ['set', 'op', ['load', 'i32.load8_u', 'ip']],
-      ['set', 'dp', ['i32.add', 'ctx', ['load', 'i32.load8_u', 'ip', 1]]],
-      ['set', 'sp', ['i32.add', 'ctx', ['load', 'i32.load16_u', 'ip', 2]]],
+      ['set', 'op', ld32('ip')],
+      ['set', 'dp', ld32('ip', 4)],
+      ['set', 'sp', ld32('ip', 8)],
       ...dispatch(),
     ]]]],
     // end of iteration

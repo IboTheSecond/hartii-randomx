@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads';
 import { EventEmitter } from 'node:events';
 import { CACHE_WORDS, DATASET_ITEMS, DATASET_WORDS } from '../engine/randomx.mjs';
 import { parseTarget } from '../net/protocol.mjs';
+import { createMemory, memoryPlan, wasmSupported, WasmEngine } from '../wasm/api.mjs';
 
 const WORKER_URL = new URL('./worker.mjs', import.meta.url);
 
@@ -11,14 +12,22 @@ const WORKER_URL = new URL('./worker.mjs', import.meta.url);
  * mode: 'full' (2 GiB dataset built once, fast hashing) or 'light' (256 MiB cache only, ~100x slower).
  */
 export class Miner extends EventEmitter {
-  constructor({ threads, mode = 'full', skipFill = false }) {
+  /** engine: 'wasm' (default when supported) or 'js' (pure JavaScript reference engine). */
+  constructor({ threads, mode = 'full', skipFill = false, engine, extraContexts = 0 }) {
     super();
     this.threads = threads;
     this.mode = mode;
     this.skipFill = skipFill; // timing runs only: leaves the dataset unfilled (hashes are NOT valid)
     this.full = mode === 'full';
-    this.cacheSab = new SharedArrayBuffer(CACHE_WORDS * 4);
-    this.datasetSab = this.full ? new SharedArrayBuffer(DATASET_WORDS * 4) : null;
+    this.engine = engine || (wasmSupported() ? 'wasm' : 'js');
+    this.cacheSab = null; this.datasetSab = null; this.mem = null;
+    if (this.engine === 'wasm') {
+      this.plan = memoryPlan(threads + extraContexts, this.full);
+      this.mem = createMemory(this.plan);
+    } else {
+      this.cacheSab = new SharedArrayBuffer(CACHE_WORDS * 4);
+      this.datasetSab = this.full ? new SharedArrayBuffer(DATASET_WORDS * 4) : null;
+    }
     this.currentSeed = null;
     this.workers = [];
     this.rates = new Array(threads).fill(0);
@@ -27,7 +36,7 @@ export class Miner extends EventEmitter {
     this.busy = false;
     this.pendingJob = null;
     for (let i = 0; i < threads; i++) {
-      const w = new Worker(WORKER_URL, { workerData: { cacheSab: this.cacheSab, datasetSab: this.datasetSab, threadIndex: i } });
+      const w = new Worker(WORKER_URL, { workerData: { engine: this.engine, mem: this.mem, threads: threads + extraContexts, full: this.full, cacheSab: this.cacheSab, datasetSab: this.datasetSab, threadIndex: i } });
       w.on('message', (m) => this.#onMsg(i, m));
       w.on('error', (e) => this.emit('error', e));
       this.workers.push(w);
@@ -47,6 +56,12 @@ export class Miner extends EventEmitter {
   #all(type, msgFn) {
     return Promise.all(this.workers.map((w, i) => { const p = this.#wait(type, i); w.postMessage(msgFn(i)); return p; }));
   }
+
+  /** wasm engine only: a main-thread engine bound to the extra context (extraContexts >= 1), e.g. to verify hashes. */
+  mainEngine() { return new WasmEngine(this.mem, this.plan, this.threads); }
+
+  /** Int32Array view of the 256 MiB cache (either engine). */
+  cacheView() { return this.mem ? new Int32Array(this.mem.buffer, this.plan.cacheBase, CACHE_WORDS) : new Int32Array(this.cacheSab); }
 
   hashrate() { return this.rates.reduce((a, b) => a + b, 0); }
   get datasetProgress() { return this.fillItems / DATASET_ITEMS; }

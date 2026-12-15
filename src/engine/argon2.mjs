@@ -84,7 +84,8 @@ export const ARGON_MEMORY_BLOCKS = 262144;
 const SALT = new Uint8Array([0x52, 0x61, 0x6e, 0x64, 0x6f, 0x6d, 0x58, 0x03]); // "RandomX\x03"
 
 /** Fill `mem` (Int32Array, 262144*256 words) with the RandomX cache for `key` (Uint8Array). */
-export function argon2dFillCache(key, mem, onProgress) {
+/** First half of the cache fill: H0 and the first two blocks (written to mem words 0..511). */
+export function argon2dSeedBlocks(key, mem) {
   const T_COST = 3, LANES = 1, M = ARGON_MEMORY_BLOCKS;
   // H0
   const pre = new Uint8Array(10 * 4 + key.length + SALT.length);
@@ -104,6 +105,11 @@ export function argon2dFillCache(key, mem, onProgress) {
     const blk = blake2bLong(seed, 1024);
     mem.set(new Int32Array(blk.buffer, blk.byteOffset, 256), b * 256);
   }
+}
+
+export function argon2dFillCache(key, mem, onProgress) {
+  const T_COST = 3, M = ARGON_MEMORY_BLOCKS;
+  argon2dSeedBlocks(key, mem);
   const laneLen = M, segLen = M / 4;
   for (let pass = 0; pass < T_COST; pass++) {
     for (let slice = 0; slice < 4; slice++) {

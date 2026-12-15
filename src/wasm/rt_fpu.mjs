@@ -149,7 +149,7 @@ const vadjust = {
 const nz = (x) => ['f64x2.ne', x, ZEROV];
 function vbin(name, fallback, build) {
   return {
-    name, params: [['a', V128], ['b', V128], ['mode', I32]], locals: [['s', V128], ['err', V128], ['ok', V128], ['p', V128], ['bb', V128], ['rem', V128]], results: [V128],
+    name, export: true, params: [['a', V128], ['b', V128], ['mode', I32]], locals: [['s', V128], ['err', V128], ['ok', V128], ['p', V128], ['bb', V128], ['rem', V128]], results: [V128],
     body: [...build(), ['if', ['i32.eqz', ['i64x2.all_true', 'ok']], [['return', ['call', fallback, 'a', 'b', 'mode']]]], ['return', ['call', 'vadjust', 's', 'err', 'mode']]],
   };
 }
@@ -178,7 +178,7 @@ const vdiv = vbin('vdivR', 'vdivS', () => [
   ['set', 'err', ['v128.bitselect', ['f64x2.neg', 'rem'], 'rem', ['f64x2.lt', 'b', ZEROV]]],
 ]);
 const vsqrt2 = {
-  name: 'vsqrtR', params: [['a', V128], ['mode', I32]], locals: [['s', V128], ['p', V128], ['ok', V128], ['rem', V128]], results: [V128], body: [
+  name: 'vsqrtR', export: true, params: [['a', V128], ['mode', I32]], locals: [['s', V128], ['p', V128], ['ok', V128], ['rem', V128]], results: [V128], body: [
     ['set', 'ok', ['v128.and', ['f64x2.gt', 'a', ZEROV], ['f64x2.le', 'a', BIGV]]],
     ['if', ['i32.eqz', ['i64x2.all_true', 'ok']], [['return', ['call', 'vsqrtS', 'a', 'mode']]]],
     ['set', 's', ['f64x2.sqrt', 'a']], ['set', 'p', ['f64x2.mul', 's', 's']],
