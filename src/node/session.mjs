@@ -11,13 +11,21 @@ export class MiningSession extends EventEmitter {
     this.miner = new Miner({ threads, mode });
     this.client = new StratumClient({ host, port, login, pass, useTls });
     this.accepted = 0; this.rejected = 0; this.height = 0; this.difficulty = 0; this.curJobId = null;
+    this.stopped = false;
+    this.inFlight = new Set();
     this.miner.on('status', (s) => this.emit('log', s));
     this.miner.on('error', (e) => this.emit('log', 'worker error: ' + e.message));
     this.miner.on('share', async (s) => {
-      if (s.jobId !== this.curJobId) { this.emit('log', 'stale share dropped'); return; }
+      if (this.stopped || s.jobId !== this.curJobId) { if (!this.stopped) this.emit('log', 'stale share dropped'); return; }
       this.emit('log', `share found (nonce ${s.nonce}), submitting`);
-      const ok = await this.client.submit(s.jobId, s.nonce, s.result);
-      if (ok) this.accepted++; else this.rejected++;
+      const p = this.client.submit(s.jobId, s.nonce, s.result);
+      this.inFlight.add(p);
+      try {
+        const ok = await p;
+        if (!this.stopped) { if (ok) this.accepted++; else this.rejected++; }
+      } finally {
+        this.inFlight.delete(p);
+      }
     });
     this.client.on('accepted', (i) => this.emit('accepted', i));
     this.client.on('rejected', (i) => this.emit('rejected', i));
@@ -30,7 +38,13 @@ export class MiningSession extends EventEmitter {
       if (this.curJobId === j.jobId) this.miner.setJob({ jobId: j.jobId, blob: j.blob, target: j.target });
     });
   }
-  async start() { await this.client.connect(); }
+  async start() { this.stopped = false; await this.client.connect(); }
   hashrate() { return this.miner.hashrate(); }
-  async stop() { this.miner.stop(); this.client.close(); await this.miner.terminate(); }
+  async stop() {
+    this.stopped = true;
+    this.miner.stop();
+    await this.miner.terminate();
+    await Promise.allSettled([...this.inFlight]);
+    this.client.close();
+  }
 }

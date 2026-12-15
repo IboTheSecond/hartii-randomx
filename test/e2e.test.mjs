@@ -14,6 +14,7 @@ test('mines shares that an independent verifier accepts', async () => {
   const target = 'ffffffff'; // every hash qualifies
   let session, verifier, checked = 0, bad = 0;
   const server = net.createServer((sock) => {
+    sock.on('error', () => {});
     let buf = '';
     sock.on('data', (d) => {
       buf += d; let i;
