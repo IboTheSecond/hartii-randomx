@@ -75,7 +75,11 @@ How close to XMRig: no public XMRig figure for the i7-1255U was found (the close
 
 What limits it: the VM is an interpreter, and a WASM interpreter has one indirect dispatch jump per RandomX instruction. On random programs that jump is mispredicted almost every time: measured 3 ns per instruction when the instruction repeats, 14 ns on random mixes on a P-core, 30 to 48 ns on an E-core. Eight of the ten mining threads here run on E-cores. Native miners generate straight-line machine code and have none of this. A per-program WASM JIT removes the dispatch but V8 has to compile every program (8 per hash, all different); measured Liftoff compile cost was about as large as the execution itself, and TurboFan about 10x more. Pure JS/WASM realistically lands at roughly 10 to 25 percent of native; the remaining levers are listed in CHANGELOG.md.
 
-## Native engine (`native/`, crate 0.1.0)
+## Native engine (`native/`, crate 0.1.0) — BETA
+
+> **Beta.** All official RandomX vectors pass and the JIT matches the interpreter on 12,000 random programs and the
+> BigInt reference VM; ~990 H/s measured on an i7-1255U laptop (10 threads). Not yet run long-term against a real
+> pool, plain TCP only (no TLS), and large pages are untested. Use at your own risk and report issues.
 
 A Rust crate, std only, zero dependencies (`cargo build --release --offline`), written from the RandomX specification. Windows x86-64 (needs AES-NI, SSE4.1; AVX2 used when present). Binary: `hartii-rx`.
 
