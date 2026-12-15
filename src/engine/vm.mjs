@@ -355,3 +355,6 @@ export class RandomXVM {
     this.fprc = fprc;
   }
 }
+
+// Decoder layout, shared with the WebAssembly JIT (src/wasm/jit.mjs).
+export { IMM, ZERO, L1_MASK, L2_MASK, L3_MASK };

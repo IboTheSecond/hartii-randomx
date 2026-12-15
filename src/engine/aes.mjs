@@ -109,3 +109,6 @@ function aesencKey(s, o, input, p, enc) {
   tmpKey[0] = input[p]; tmpKey[1] = input[p + 1]; tmpKey[2] = input[p + 2]; tmpKey[3] = input[p + 3];
   if (enc) aesenc(s, o, tmpKey); else aesdec(s, o, tmpKey);
 }
+
+// Tables and constants, shared with the WebAssembly runtime (src/wasm).
+export { Te0, Te1, Te2, Te3, Td0, Td1, Td2, Td3, GEN1R, GEN4R, HASH_STATE, HASH_XKEY0, HASH_XKEY1 };
