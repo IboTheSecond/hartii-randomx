@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased: native engine (crate `native/` 0.1.0)
+## 1.0.0 (2026-12-15) — Pure Rust, Zero JavaScript
+- Replaced the entire JavaScript/Node/WASM codebase with the standalone pure-Rust `hartii-rx` crate at the repository root (zero external crates, `std` only, MIT).
+- Added automatic pool reconnect with exponential backoff (2s to 60s) keeping the 2.18 GiB RandomX dataset warm in RAM across pool drops.
+- Added localhost-only (`127.0.0.1`) HTTP JSON status server (`--http-port PORT`, `GET /status` and `GET /api/status`) for `hartii-hub` and dashboards.
+- Added cross-platform Linux x86-64 + Windows x86-64 JIT execution (`extern "win64"` ABI + Unix `mmap`/`mprotect`/`munmap`) and cross-OS GitHub Actions CI + release binary builds.
+- Added live pool block `height` tracking in status lines, `--version`/`-V` flag, and `--no-governor` flag.
+
+## 0.3.0-beta.1 (native engine preview)
 - Rust std-only RandomX miner `hartii-rx` with an x86-64 JIT (per-thread patched-in-place code buffer, W^X flips), SuperscalarHash JIT, AES-NI, AVX2 Argon2d, stratum client (plain TCP), thread pinning (P cores first), governor, `tune`, `diff`, `bench`, `mine`.
 - 978 to 990 H/s full mode on the i7-1255U (wasm 0.2.0: 63 to 115), dataset in 7 s, cache in 0.4 s. All official vectors and a 12000-program JIT-versus-interpreter differential pass.
 - `--engine native` in the JS CLI (falls back to wasm if the binary is missing or `--tls` is used). New tests `test/native-diff.mjs`, `test/native-e2e.mjs`.

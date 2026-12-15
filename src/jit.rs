@@ -1,6 +1,9 @@
 //! x86-64 JIT: (1) SuperscalarHash dataset-item builder, (2) per-program RandomX VM loop.
 use crate::asm::*;
+#[cfg(windows)]
 use crate::mem::sys;
+#[cfg(unix)]
+use crate::mem::unix;
 use crate::superscalar::*;
 use crate::vm::{Decoded, Kind};
 
@@ -22,7 +25,22 @@ impl CodeBuf {
             }
             Some(CodeBuf { ptr: p as *mut u8, cap })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        unsafe {
+            let p = unix::mmap(
+                std::ptr::null_mut(),
+                cap,
+                unix::PROT_READ | unix::PROT_WRITE | unix::PROT_EXEC,
+                unix::MAP_PRIVATE | unix::MAP_ANON,
+                -1,
+                0,
+            );
+            if p == unix::MAP_FAILED || p.is_null() {
+                return None;
+            }
+            Some(CodeBuf { ptr: p as *mut u8, cap })
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = cap;
             None
@@ -44,6 +62,10 @@ impl Drop for CodeBuf {
         unsafe {
             sys::VirtualFree(self.ptr as *mut _, 0, sys::MEM_RELEASE);
         }
+        #[cfg(unix)]
+        unsafe {
+            unix::munmap(self.ptr as *mut _, self.cap);
+        }
     }
 }
 
@@ -56,8 +78,8 @@ fn r(i: u8) -> u8 {
 // SuperscalarHash item builder
 // ------------------------------------------------------------------------------------------
 
-/// `fn(cache: *const u8, out: *mut u8, first_item: u64, count: u64)` (Windows x64 ABI).
-pub type ItemFn = unsafe extern "system" fn(*const u8, *mut u8, u64, u64);
+/// `fn(cache: *const u8, out: *mut u8, first_item: u64, count: u64)` (Windows x64 ABI on all x86_64 OSes).
+pub type ItemFn = unsafe extern "win64" fn(*const u8, *mut u8, u64, u64);
 
 pub struct ItemJit {
     _code: CodeBuf,
@@ -219,7 +241,7 @@ impl Default for Opts {
     }
 }
 
-pub type ProgFn = unsafe extern "system" fn(*mut JitCtx);
+pub type ProgFn = unsafe extern "win64" fn(*mut JitCtx);
 
 pub const REGION_OFF: usize = 1024;
 pub const EPI_OFF: usize = 512;
@@ -596,7 +618,29 @@ impl ProgJit {
             let _ = &mut pj;
             Some(pj)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        unsafe {
+            let cap = 65536;
+            let prot = if wx { unix::PROT_READ | unix::PROT_WRITE } else { unix::PROT_READ | unix::PROT_WRITE | unix::PROT_EXEC };
+            let p = unix::mmap(std::ptr::null_mut(), cap, prot, unix::MAP_PRIVATE | unix::MAP_ANON, -1, 0);
+            if p == unix::MAP_FAILED || p.is_null() {
+                return None;
+            }
+            let mut pj = ProgJit { ptr: p as *mut u8, cap, wx, asm: Asm::new(), opts };
+            let mut a = Asm::new();
+            emit_prologue(&mut a);
+            std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr, a.buf.len());
+            emit_epilogue(&mut a);
+            std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr.add(EPI_OFF), a.buf.len());
+            emit_epilogue2(&mut a);
+            std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr.add(EPI2_OFF), a.buf.len());
+            if wx {
+                unix::mprotect(pj.ptr as *mut _, pj.cap, unix::PROT_READ | unix::PROT_EXEC);
+            }
+            let _ = &mut pj;
+            Some(pj)
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (wx, opts);
             None
@@ -633,6 +677,17 @@ impl ProgJit {
             }
             sys::FlushInstructionCache(sys::GetCurrentProcess(), self.ptr as *const _, REGION_OFF + len);
         }
+        #[cfg(unix)]
+        unsafe {
+            let span = (REGION_OFF + len + 4095) & !4095;
+            if self.wx {
+                unix::mprotect(self.ptr as *mut _, span, unix::PROT_READ | unix::PROT_WRITE);
+            }
+            std::ptr::copy_nonoverlapping(self.asm.buf.as_ptr(), self.ptr.add(REGION_OFF), len);
+            if self.wx {
+                unix::mprotect(self.ptr as *mut _, span, unix::PROT_READ | unix::PROT_EXEC);
+            }
+        }
         unsafe { std::mem::transmute(self.ptr) }
     }
 }
@@ -641,6 +696,10 @@ impl Drop for ProgJit {
         #[cfg(windows)]
         unsafe {
             sys::VirtualFree(self.ptr as *mut _, 0, sys::MEM_RELEASE);
+        }
+        #[cfg(unix)]
+        unsafe {
+            unix::munmap(self.ptr as *mut _, self.cap);
         }
     }
 }

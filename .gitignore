@@ -1,4 +1,6 @@
-node_modules/
+/target
+hartii-rx.tune
 *.bin
 *.log
+*.tmp
 tmp_*

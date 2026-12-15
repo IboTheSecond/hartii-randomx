@@ -34,6 +34,27 @@ pub mod sys {
     pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 }
 
+#[cfg(unix)]
+pub mod unix {
+    use std::ffi::c_void;
+    extern "C" {
+        pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut c_void;
+        pub fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+    pub const PROT_READ: i32 = 1;
+    pub const PROT_WRITE: i32 = 2;
+    pub const PROT_EXEC: i32 = 4;
+    pub const MAP_PRIVATE: i32 = 0x02;
+    #[cfg(target_os = "linux")]
+    pub const MAP_ANON: i32 = 0x20;
+    #[cfg(not(target_os = "linux"))]
+    pub const MAP_ANON: i32 = 0x1000;
+    #[cfg(target_os = "linux")]
+    pub const MAP_HUGETLB: i32 = 0x40000;
+    pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+}
+
 /// A zeroed memory region. `large` tells whether large pages back it.
 pub struct Region {
     ptr: *mut u8,

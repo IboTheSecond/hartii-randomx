@@ -9,14 +9,32 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: hartii-rx-linux-x86_64
+            bin: target/release/hartii-rx
+          - os: windows-latest
+            artifact: hartii-rx-windows-x86_64.exe
+            bin: target/release/hartii-rx.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Create GitHub Release with generated notes
+      - run: cargo test --release --offline
+      - run: cargo build --release --offline
+      - name: Stage release binary
+        shell: bash
+        run: cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
+      - name: Publish to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        shell: bash
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.artifact }}" --clobber

@@ -67,7 +67,7 @@ impl Stratum {
         let r = s.try_clone().map_err(|e| e.to_string())?;
         let mut st = Stratum { w: s, next_id: 1, session: String::new() };
         let req = format!(
-            "{{\"id\":{},\"jsonrpc\":\"2.0\",\"method\":\"login\",\"params\":{{\"login\":{},\"pass\":{},\"agent\":\"hartii-rx/0.1.0\",\"algo\":[\"rx/0\"]}}}}\n",
+            "{{\"id\":{},\"jsonrpc\":\"2.0\",\"method\":\"login\",\"params\":{{\"login\":{},\"pass\":{},\"agent\":\"hartii-rx/1.0.0\",\"algo\":[\"rx/0\"]}}}}\n",
             st.next_id, json::quote(login), json::quote(pass)
         );
         st.next_id += 1;

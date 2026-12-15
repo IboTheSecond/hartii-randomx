@@ -1,8 +1,8 @@
 [package]
-name = "hartii-randomx-native"
-version = "0.1.0"
+name = "hartii-rx"
+version = "1.0.0"
 edition = "2021"
-description = "Native RandomX (rx/0) CPU miner with an x86-64 JIT. std only, no dependencies."
+description = "Pure-Rust Monero (RandomX rx/0) CPU miner with x86-64 JIT, AVX2 Argon2d, AES-NI, auto-reconnect, and HTTP status API. Zero dependencies."
 license = "MIT"
 publish = false
 

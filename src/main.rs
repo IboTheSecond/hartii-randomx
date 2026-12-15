@@ -8,10 +8,13 @@ mod jit;
 mod json;
 mod miner;
 mod mem;
+mod status;
 mod stratum;
 mod superscalar;
 mod vectors;
 mod vm;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 use dataset::*;
 use std::sync::Arc;
@@ -120,7 +123,7 @@ impl Args {
         while i < argv.len() {
             let a = &argv[i];
             if let Some(k) = a.strip_prefix("--") {
-                if ["tls", "full", "light", "solo", "no-large-pages", "rwx", "interp-only", "per-core", "no-pin", "no-swap-movs", "no-mxcsr-skip", "large-scratch"].contains(&k) {
+                if ["tls", "full", "light", "solo", "no-large-pages", "no-governor", "rwx", "interp-only", "per-core", "no-pin", "no-swap-movs", "no-mxcsr-skip", "large-scratch"].contains(&k) {
                     kv.insert(k.to_string(), "1".into());
                 } else {
                     i += 1;
@@ -292,7 +295,7 @@ fn cmd_bench(a: &Args) -> i32 {
     if !aes::has_aesni() { eprintln!("AES-NI/SSE4.1 required"); return 2; }
     let cfg = miner_cfg(a);
     let topo = mem::cpu_topology();
-    println!("hartii-rx 0.1.0 bench: {} logical CPUs, {} physical cores, threads {}, pin order {:?}", topo.len().max(1), miner::physical_cores(), cfg.threads, cfg.cpus);
+    println!("hartii-rx {} bench: {} logical CPUs, {} physical cores, threads {}, pin order {:?}", VERSION, topo.len().max(1), miner::physical_cores(), cfg.threads, cfg.cpus);
     let key = b"bench key";
     let t0 = Instant::now();
     let cache = Arc::new(Cache::new(key, false).unwrap());
@@ -379,7 +382,7 @@ fn cmd_mine(a: &Args) -> i32 {
     }
     let pool = match a.get("pool") { Some(p) => p.clone(), None => { eprintln!("mine needs --pool host:port"); return 2; } };
     if a.has("tls") {
-        eprintln!("this native build speaks plain TCP only (std has no TLS and the crate takes no dependencies). Use a non-TLS pool port, or the JS CLI with --tls.");
+        eprintln!("this zero-dependency build speaks plain TCP only. Use a non-TLS pool port or a local TLS tunnel (e.g. stunnel).");
         return 2;
     }
     let (host, port) = match pool.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(0)), None => (pool.clone(), 0) };
@@ -387,72 +390,161 @@ fn cmd_mine(a: &Args) -> i32 {
     let login = match a.get("diff") { Some(d) => format!("{}+{}", wallet, d), None => wallet.clone() };
     let pass = a.get("worker").cloned().unwrap_or_else(|| "hartii".into());
     let minutes = a.num("minutes").unwrap_or(0) as u64;
+    let http_port = a.num("http-port").map(|p| p as u16);
     let cfg = miner_cfg(a);
     let started = Instant::now();
     let log = move |s: &str| println!("[{:>6.0}s] {}", started.elapsed().as_secs_f64(), s);
-    log(&format!("hartii-rx 0.1.0: {} mode, {} threads, pool {}:{}", if cfg.light { "light" } else { "full" }, cfg.threads, host, port));
-    let (ev_tx, ev_rx) = channel();
+    let mode_str = if cfg.light { "light" } else { "full" };
+    log(&format!("hartii-rx {}: {} mode, {} threads, pool {}:{}", VERSION, mode_str, cfg.threads, host, port));
+
+    let snap_state = Arc::new(std::sync::Mutex::new(status::Snapshot {
+        version: VERSION,
+        mode: mode_str,
+        pool: format!("{}:{}", host, port),
+        connected: false,
+        uptime_sec: 0,
+        threads: cfg.threads,
+        active_workers: cfg.threads,
+        hashrate: 0.0,
+        total_hashes: 0,
+        accepted: 0,
+        rejected: 0,
+        height: 0,
+        difficulty: 0.0,
+        large_pages: false,
+        reconnects: 0,
+    }));
+    if let Some(hp) = http_port {
+        match status::spawn(hp, snap_state.clone()) {
+            Ok(()) => log(&format!("http status API listening on http://127.0.0.1:{}/status", hp)),
+            Err(e) => { eprintln!("{}", e); return 2; }
+        }
+    }
+
     let (sh_tx, sh_rx) = channel();
-    let mut st = match stratum::Stratum::connect(&host, port, &login, &pass, ev_tx) { Ok(s) => s, Err(e) => { eprintln!("{}", e); return 1; } };
-    log("logged in");
     let mut m = miner::Miner::new(cfg.clone(), sh_tx, Box::new(move |s| println!("[{:>6.0}s] {}", started.elapsed().as_secs_f64(), s)));
-    let mut cur_job = String::new();
-    let mut diff = 0.0f64;
-    let (mut acc, mut rej) = (0u32, 0u32);
-    let mut pending = std::collections::HashSet::new();
-    let mut last_status = Instant::now();
-    let mut last_keep = Instant::now();
-    let mut last_hashes = (0u64, Instant::now());
+    let (mut acc, mut rej, mut reconnects) = (0u32, 0u32, 0u32);
+    let mut backoff_sec = 2u64;
     let mut gov = miner::Governor::new(cfg.threads);
-    loop {
-        match ev_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(stratum::Event::Job(j)) => {
-                if j.seed.is_empty() { eprintln!("pool sent no seed_hash"); return 1; }
-                if let Err(e) = m.set_seed(&j.seed) { eprintln!("{}", e); return 1; }
-                cur_job = j.job_id.clone();
-                diff = j.difficulty;
-                m.set_job(miner::Job { id: j.job_id, blob: j.blob, target: j.target });
-            }
-            Ok(stratum::Event::Reply(id, ok, err)) => {
-                if pending.remove(&id) {
-                    if ok { acc += 1; log(&format!("share ACCEPTED ({} accepted / {} rejected)", acc, rej)); }
-                    else { rej += 1; log(&format!("share REJECTED {}", err)); }
-                }
-            }
-            Ok(stratum::Event::Closed(why)) => { log(&format!("pool connection lost ({}), exiting", why)); m.stop(); return 1; }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {}
-        }
-        while let Ok(s) = sh_rx.try_recv() {
-            if s.job_id != cur_job { continue; }
-            log(&format!("share found (nonce {}), submitting", vectors::hex(&s.nonce.to_le_bytes())));
-            match st.submit(&s.job_id, s.nonce, &s.result) { Ok(id) => { pending.insert(id); } Err(e) => { log(&format!("submit failed: {}", e)); } }
-        }
-        if last_keep.elapsed() > Duration::from_secs(30) { st.keepalive(); last_keep = Instant::now(); }
-        if last_status.elapsed() > Duration::from_secs(15) {
-            let h = m.total_hashes();
-            let now = Instant::now();
-            let hr = (h - last_hashes.0) as f64 / (now - last_hashes.1).as_secs_f64();
-            last_hashes = (h, now);
-            last_status = now;
-            if !a.has("no-governor") {
-                let want = gov.update(hr);
-                if want != m.active() { log(&format!("governor: {} active workers (hashrate window {} H/s)", want, fmt_hr(hr))); m.set_active(want); }
-            }
-            let eta = if hr > 0.0 && diff > 0.0 { format!(" | ~{} s/share expected at diff {}", fmt_hr(diff / hr), fmt_hr(diff)) } else { String::new() };
-            log(&format!("{} H/s | shares {} ok / {} rejected{}", fmt_hr(hr), acc, rej, eta));
-        }
+    let mut last_status = Instant::now();
+    let mut last_hashes = (0u64, Instant::now());
+
+    'outer: loop {
         if minutes > 0 && started.elapsed() > Duration::from_secs(minutes * 60) {
             log("time limit reached, stopping");
             m.stop();
-            st.close();
             return 0;
+        }
+        let (ev_tx, ev_rx) = channel();
+        let mut st = match stratum::Stratum::connect(&host, port, &login, &pass, ev_tx) {
+            Ok(s) => {
+                backoff_sec = 2;
+                s
+            }
+            Err(e) => {
+                if let Ok(mut g) = snap_state.lock() { g.connected = false; g.uptime_sec = started.elapsed().as_secs(); }
+                log(&format!("pool error: {} (reconnecting in {} s)", e, backoff_sec));
+                std::thread::sleep(Duration::from_secs(backoff_sec));
+                backoff_sec = (backoff_sec * 2).min(60);
+                reconnects += 1;
+                continue;
+            }
+        };
+        if let Ok(mut g) = snap_state.lock() { g.connected = true; g.reconnects = reconnects; }
+        log("logged in");
+        let mut cur_job = String::new();
+        let mut diff = 0.0f64;
+        let mut height = 0u64;
+        let mut pending = std::collections::HashSet::new();
+        let mut last_keep = Instant::now();
+
+        loop {
+            match ev_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(stratum::Event::Job(j)) => {
+                    if j.seed.is_empty() { log("pool error: pool sent no seed_hash"); continue; }
+                    if let Err(e) = m.set_seed(&j.seed) { eprintln!("{}", e); m.stop(); return 1; }
+                    cur_job = j.job_id.clone();
+                    diff = j.difficulty;
+                    if j.height > 0 { height = j.height; }
+                    m.set_job(miner::Job { id: j.job_id, blob: j.blob, target: j.target });
+                    if let Ok(mut g) = snap_state.lock() {
+                        g.height = height;
+                        g.difficulty = diff;
+                    }
+                }
+                Ok(stratum::Event::Reply(id, ok, err)) => {
+                    if pending.remove(&id) {
+                        if ok { acc += 1; log(&format!("share ACCEPTED ({} accepted / {} rejected)", acc, rej)); }
+                        else { rej += 1; log(&format!("share REJECTED {}", err)); }
+                    }
+                }
+                Ok(stratum::Event::Closed(why)) => {
+                    if let Ok(mut g) = snap_state.lock() { g.connected = false; }
+                    log(&format!("pool connection lost ({}), reconnecting in {} s", why, backoff_sec));
+                    st.close();
+                    std::thread::sleep(Duration::from_secs(backoff_sec));
+                    backoff_sec = (backoff_sec * 2).min(60);
+                    reconnects += 1;
+                    continue 'outer;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Ok(mut g) = snap_state.lock() { g.connected = false; }
+                    log(&format!("pool connection lost (reader exited), reconnecting in {} s", backoff_sec));
+                    st.close();
+                    std::thread::sleep(Duration::from_secs(backoff_sec));
+                    backoff_sec = (backoff_sec * 2).min(60);
+                    reconnects += 1;
+                    continue 'outer;
+                }
+            }
+            while let Ok(s) = sh_rx.try_recv() {
+                if s.job_id != cur_job { continue; }
+                log(&format!("share found (nonce {}), submitting", vectors::hex(&s.nonce.to_le_bytes())));
+                match st.submit(&s.job_id, s.nonce, &s.result) { Ok(id) => { pending.insert(id); } Err(e) => { log(&format!("submit failed: {}", e)); } }
+            }
+            if last_keep.elapsed() > Duration::from_secs(30) { st.keepalive(); last_keep = Instant::now(); }
+            if last_status.elapsed() > Duration::from_secs(15) {
+                let h = m.total_hashes();
+                let now = Instant::now();
+                let hr = (h - last_hashes.0) as f64 / (now - last_hashes.1).as_secs_f64();
+                last_hashes = (h, now);
+                last_status = now;
+                if !a.has("no-governor") {
+                    let want = gov.update(hr);
+                    if want != m.active() { log(&format!("governor: {} active workers (hashrate window {} H/s)", want, fmt_hr(hr))); m.set_active(want); }
+                }
+                if let Ok(mut g) = snap_state.lock() {
+                    g.uptime_sec = started.elapsed().as_secs();
+                    g.active_workers = m.active();
+                    g.hashrate = hr;
+                    g.total_hashes = h;
+                    g.accepted = acc;
+                    g.rejected = rej;
+                    g.height = height;
+                    g.difficulty = diff;
+                    g.reconnects = reconnects;
+                }
+                let h_str = if height > 0 { height.to_string() } else { "?".into() };
+                let eta = if hr > 0.0 && diff > 0.0 { format!(" | ~{} s/share expected at diff {}", fmt_hr(diff / hr), fmt_hr(diff)) } else { String::new() };
+                log(&format!("{} H/s | shares {} ok / {} rejected | height {}{}", fmt_hr(hr), acc, rej, h_str, eta));
+            }
+            if minutes > 0 && started.elapsed() > Duration::from_secs(minutes * 60) {
+                log("time limit reached, stopping");
+                m.stop();
+                st.close();
+                return 0;
+            }
         }
     }
 }
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|x| x == "--version" || x == "-V") {
+        println!("hartii-rx {}", VERSION);
+        std::process::exit(0);
+    }
     let a = Args::parse(&argv);
     let code = match a.cmd.as_str() {
         "test" => cmd_test(&argv[1..]),
@@ -461,7 +553,7 @@ fn main() {
         "mine" => cmd_mine(&a),
         "tune" => cmd_tune(&a, argv.get(1).map(|s| s.as_str()).unwrap_or("jit")),
         _ => {
-            println!("hartii-rx 0.1.0 (native RandomX rx/0, x86-64 JIT)\n  hartii-rx test [--interp-only]\n  hartii-rx diff [--cases N] [--js-cases N] [--iters N] [--out FILE]\n  hartii-rx bench [--full] [--threads N] [--seconds S] [--per-core] [--light]\n  hartii-rx mine --pool host:port --wallet <addr> [--threads N] [--minutes M] [--diff D] [--light] [--worker NAME]\n  flags: --cpus 0,2,4 (explicit pinning) --no-pin --no-large-pages --rwx (keep JIT buffer RWX instead of W^X)");
+            println!("hartii-rx {} (pure-Rust Monero RandomX rx/0 miner, x86-64 JIT)\n  hartii-rx test [--interp-only]\n  hartii-rx diff [--cases N] [--iters N]\n  hartii-rx bench [--full] [--threads N] [--seconds S] [--per-core] [--light]\n  hartii-rx tune [jit|threads]\n  hartii-rx mine --pool host:port --wallet <addr> [--threads auto|N] [--minutes M] [--diff D] [--light] [--worker NAME] [--http-port PORT]\n  flags: --cpus 0,2,4 --no-pin --no-large-pages --no-governor --priority below --ways 1|2 --rwx --version", VERSION);
             0
         }
     };
