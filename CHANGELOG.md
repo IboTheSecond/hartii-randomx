@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 (2026-12-16) — Self-Modifying JIT Compiler Passes, Full 256-Bit VAES 1R/4R & Linux HugePages
+- **x86-64 JIT compiler optimizations (`src/vm.rs`, `src/jit.rs`):**
+  - **Dead-`CFROUND` Elimination:** statically eliminates redundant `ldmxcsr` pipeline-serializing stalls when followed by another unconditional `CFROUND` prior to any rounding-sensitive FP instruction.
+  - **Speculative Early DRAM Prefetch:** schedules next-iteration dataset cache-line prefetch immediately after the final `Cbranch` / write to `readReg2`/`readReg3` (~40–120 instructions ahead of the loop tail), adding ~35–45% DRAM latency-hiding lead time.
+  - **Self-Modifying Baked 64-Bit Dataset Immediate:** patches `dataset_base + dataset_offset` directly as a 64-bit immediate into the JIT machine code (`patch_ds` / `patch_pair_ds`), eliminating 16,384 context memory loads per hash.
+  - **Software-Pipelined `SuperscalarHash` (`build_item_jit`):** prefetches L1 cache line for `item + 2` at loop entry (~6.4 s full 2.18 GiB dataset build on i7-1255U).
+- **256-bit VAES (`AVX2`) `AesGenerator4R` (`src/aes.rs`):** upgraded `fill_aes_4rx4` (17.4 KiB bytecode generation per hash) to dual-lane YMM VAES, halving AES round instruction count with bit-exact SSE parity test.
+- **Linux 2 MiB Huge Pages & Hybrid P/E-Core Topology (`src/mem.rs`):** added `MAP_HUGETLB` + unprivileged 2 MiB-aligned `MADV_HUGEPAGE` THP allocation, `/sys/devices/system/cpu` `core_id` + `cpu_capacity` hybrid P-core sorting, `sched_setaffinity`, and `nice`.
+- Verified bit-for-bit across all official `tevador/RandomX` vectors, 3,000 dataset items, 300 interleaved pairs, and 2,000 differential JIT fuzz runs (`500` programs × `4` IEEE-754 rounding modes, `0` mismatches).
+
 ## 1.0.0 (2026-12-15) — Pure Rust, Zero JavaScript
 - Replaced the entire JavaScript/Node/WASM codebase with the standalone pure-Rust `hartii-rx` crate at the repository root (zero external crates, `std` only, MIT).
 - Added automatic pool reconnect with exponential backoff (2s to 60s) keeping the 2.18 GiB RandomX dataset warm in RAM across pool drops.

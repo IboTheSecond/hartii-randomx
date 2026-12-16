@@ -130,6 +130,11 @@ pub fn build_item_jit(progs: &[SsProgram]) -> Option<ItemJit> {
     a.mov_rr(RBX, 8); // item (r8)
     a.mov_rr(RBP, 9); // count (r9)
     let top = a.pos();
+    // Software-pipeline L1 cache line for item + 2 (k == 0 initial cache address) while computing current item
+    a.lea32(RCX, mem(RBX, 2));
+    a.and_ri32(RCX, (CACHE_ITEMS - 1) as i32);
+    a.shl_ri32(RCX, 6);
+    a.prefetcht0(memx(RSI, RCX, 1, 0));
     // initial register state
     a.mov_rr(r(0), RBX);
     a.add_ri(r(0), 1);
@@ -332,6 +337,10 @@ pub fn emit_epilogue2(a: &mut Asm) {
 
 /// Patched per program: loop head, the 256-instruction body, loop tail. Positions are relative to REGION_OFF.
 pub fn emit_region(a: &mut Asm, dec: &Decoded, opts: &Opts, mode: Mode) -> Option<usize> {
+    emit_region_ds(a, dec, opts, mode, 0)
+}
+
+pub fn emit_region_ds(a: &mut Asm, dec: &Decoded, opts: &Opts, mode: Mode, ds_imm: u64) -> Option<usize> {
     if mode != Mode::PairB {
         a.clear();
     }
@@ -520,8 +529,27 @@ pub fn emit_region(a: &mut Asm, dec: &Decoded, opts: &Opts, mode: Mode) -> Optio
             }
             Kind::Nop => {}
         }
+        // Speculative early DRAM prefetch: as soon as the last Cbranch and last write to rr2/rr3 finish,
+        // issue the next dataset cache-line prefetch ~40-120 instructions ahead of the iteration tail.
+        if opts.prefetch != 0 && dec.early_prefetch_after == Some(i) {
+            a.load32(RAX, mem(RBP, co + O_MX));
+            a.xor_rr32(RAX, r(rr2));
+            a.xor_rr32(RAX, r(rr3));
+            a.and_ri32(RAX, 0x7fffffc0);
+            if ds_imm != 0 {
+                a.mov_ri64(RDX, ds_imm);
+            } else {
+                a.load64(RDX, mem(RBP, co + O_DS));
+            }
+            match opts.prefetch {
+                1 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 1),
+                2 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 0),
+                3 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 2),
+                _ => {}
+            }
+        }
     }
-    starts[256] = a.pos();
+    let _ = starts[255];
 
     // end of iteration
     a.load32(RAX, mem(RBP, co + O_MX));
@@ -529,12 +557,18 @@ pub fn emit_region(a: &mut Asm, dec: &Decoded, opts: &Opts, mode: Mode) -> Optio
     a.xor_rr32(RAX, r(rr3));
     a.and_ri32(RAX, 0x7fffffc0);
     a.load32(RCX, mem(RBP, co + O_MA));
-    a.load64(RDX, mem(RBP, co + O_DS));
-    match opts.prefetch {
-        1 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 1),
-        2 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 0),
-        3 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 2),
-        _ => {}
+    if ds_imm != 0 {
+        a.mov_ri64(RDX, ds_imm);
+    } else {
+        a.load64(RDX, mem(RBP, co + O_DS));
+    }
+    if dec.early_prefetch_after.is_none() {
+        match opts.prefetch {
+            1 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 1),
+            2 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 0),
+            3 => a.prefetch_hint(memx(RDX, RAX, 1, 0), 2),
+            _ => {}
+        }
     }
     for i in 0..8u8 {
         a.xor_rm(r(i), memx(RDX, RCX, 1, 8 * i as i32));
@@ -649,15 +683,25 @@ impl ProgJit {
 
     /// Patch the program region for `dec` and return the entry point.
     pub fn patch(&mut self, dec: &Decoded) -> ProgFn {
-        emit_region(&mut self.asm, dec, &self.opts, Mode::Single);
+        self.patch_ds(dec, 0)
+    }
+
+    /// Patch the program region with a self-modifying 64-bit baked `dataset + offset` immediate pointer.
+    pub fn patch_ds(&mut self, dec: &Decoded, ds_imm: u64) -> ProgFn {
+        emit_region_ds(&mut self.asm, dec, &self.opts, Mode::Single, ds_imm);
         self.install()
     }
 
     /// Patch the region with two interleaved programs (one iteration of A, then one of B, ...).
     pub fn patch_pair(&mut self, da: &Decoded, db: &Decoded) -> ProgFn {
-        let fix = emit_region(&mut self.asm, da, &self.opts, Mode::PairA).unwrap();
+        self.patch_pair_ds(da, db, 0, 0)
+    }
+
+    /// Patch interleaved pair with baked 64-bit dataset immediate pointers for both lanes.
+    pub fn patch_pair_ds(&mut self, da: &Decoded, db: &Decoded, ds_a: u64, ds_b: u64) -> ProgFn {
+        let fix = emit_region_ds(&mut self.asm, da, &self.opts, Mode::PairA, ds_a).unwrap();
         self.asm.patch_here(fix);
-        emit_region(&mut self.asm, db, &self.opts, Mode::PairB);
+        emit_region_ds(&mut self.asm, db, &self.opts, Mode::PairB, ds_b);
         self.install()
     }
 

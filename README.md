@@ -1,6 +1,6 @@
-# hartii-rx (hartii-randomx v1.0.0)
+# hartii-rx (hartii-randomx v1.2.0)
 
-Pure-Rust Monero (RandomX `rx/0`) CPU miner with a hand-written x86-64 JIT compiler, AVX2 Argon2d, AES-NI 4-lane generators, automatic pool reconnect, and a localhost HTTP JSON status API.
+Pure-Rust Monero (RandomX `rx/0`) CPU miner with a hand-written self-modifying x86-64 JIT compiler, speculative early DRAM prefetch scheduling, dead-`CFROUND` elimination, 256-bit VAES (AVX2) 1R/4R dual-lane AES engines, Windows + Linux 2 MiB Huge Pages & hybrid P/E-core affinity pinning, automatic pool reconnect, and a localhost HTTP JSON status API.
 
 **Zero JavaScript. Zero external dependencies (`std` only). MIT licensed.**
 Written from the public RandomX v1.2.1 specification — no third-party miner code or binaries.
@@ -11,10 +11,10 @@ Written from the public RandomX v1.2.1 specification — no third-party miner co
 |---|---|---|
 | BLAKE2b | `src/blake2b.rs` | Pure Rust |
 | Argon2d (256 MiB cache) | `src/argon2.rs` | AVX2 BlaMka (~0.41 s single-thread) |
-| AES-NI 1R/4R | `src/aes.rs` | 4 independent lanes per round (~15 GB/s fill, ~31 GB/s hash) |
-| SuperscalarHash + Dataset | `src/superscalar.rs`, `src/dataset.rs` | JIT-compiled x86-64 item builder (~7 s for full 2.18 GiB dataset) |
-| RandomX VM + x86-64 JIT | `src/vm.rs`, `src/jit.rs`, `src/asm.rs` | Self-patching 64 KiB W^X code buffer, MXCSR directed rounding, dataset prefetch, 1-way & 2-way interleaved execution, reference interpreter oracle |
-| Memory & Affinity | `src/mem.rs` | Windows `VirtualAlloc` + large pages (`SeLockMemoryPrivilege`) & P-core-first topology pinning; Unix `mmap`/`mprotect` |
+| 256-bit VAES + AES-NI 1R/4R | `src/aes.rs` | Runtime-dispatched 256-bit YMM VAES dual-lane (`fill1r`, `fill4r`, `hash1r`) + 4x-unrolled L1-prefetched AES-NI fallback |
+| SuperscalarHash + Dataset | `src/superscalar.rs`, `src/dataset.rs` | JIT-compiled x86-64 item builder with 2-item-ahead L1 cache software pipelining |
+| Self-Modifying RandomX x86-64 JIT | `src/vm.rs`, `src/jit.rs`, `src/asm.rs` | Self-patching 64 KiB W^X code buffer, baked 64-bit dataset immediate pointers (`0` L1D reload per iter), dead-`CFROUND` serializing-stall elimination, speculative early DRAM prefetch (~40–120 ops ahead of loop tail), 1-way & 2-way interleaved execution, reference interpreter oracle |
+| Huge Pages & Hybrid Topology | `src/mem.rs` | Windows `VirtualAlloc` (`MEM_LARGE_PAGES` + `SeLockMemoryPrivilege`) & `GetLogicalProcessorInformationEx`; Linux `MAP_HUGETLB` + 2 MiB-aligned `MADV_HUGEPAGE` THP fallback, sysfs hybrid `cpu_capacity` P-core-first sorting, `sched_setaffinity`, `nice` |
 | Stratum Client | `src/stratum.rs`, `src/json.rs` | XMRig-compatible JSON-RPC, keepalives, exponential-backoff auto-reconnect |
 | HTTP Status API | `src/status.rs` | Localhost-only `127.0.0.1:<port>` `GET /status` JSON endpoint |
 | Multi-thread Miner & Governor | `src/miner.rs` | Cache-line-aligned counters, nonce partitioning, E-core contention governor |

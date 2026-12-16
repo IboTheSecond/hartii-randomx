@@ -66,6 +66,8 @@ pub struct Decoded {
     pub ma: u32,
     pub mx: u32,
     pub dataset_offset: u64,
+    /// Instruction index after which `rr[2]` and `rr[3]` are never modified and no `Cbranch` executes, allowing speculative early DRAM prefetch.
+    pub early_prefetch_after: Option<usize>,
 }
 
 fn rd32(p: &[u8], o: usize) -> u32 {
@@ -157,11 +159,70 @@ pub fn decode(p: &[u8]) -> Decoded {
         }
         ops[i] = o;
     }
+
+    // Compiler Pass 1: Dead Cfround Elimination.
+    // If a Cfround is followed by another unconditional Cfround before any rounding-sensitive FP instruction
+    // and with no Cbranch or branch landing target in between, its serializing ldmxcsr is 100% dead.
+    let mut branch_targets = [false; PROGRAM_SIZE + 1];
+    for op in &ops {
+        if op.kind == Cbranch {
+            let t = (op.aux + 1) as usize;
+            if t <= PROGRAM_SIZE {
+                branch_targets[t] = true;
+            }
+        }
+    }
+    for i in 0..PROGRAM_SIZE {
+        if ops[i].kind != Cfround {
+            continue;
+        }
+        let mut dead = false;
+        for j in (i + 1)..PROGRAM_SIZE {
+            if branch_targets[j] {
+                break;
+            }
+            match ops[j].kind {
+                Cfround => {
+                    dead = true;
+                    break;
+                }
+                Cbranch | FaddR | FaddM | FsubR | FsubM | FmulR | FdivM | FsqrtR => break,
+                _ => {}
+            }
+        }
+        if dead {
+            ops[i].kind = Nop;
+        }
+    }
+
+    // Compiler Pass 2: Early Dataset Prefetch Scheduling.
+    // Find the last instruction that either branches (Cbranch) or writes integer registers rr[2] / rr[3].
+    let (rr2, rr3) = (rr[2], rr[3]);
+    let mut last_hazard: Option<usize> = None;
+    for (i, op) in ops.iter().enumerate() {
+        let writes_rr = match op.kind {
+            Cbranch => true,
+            IswapR => op.dst == rr2 || op.dst == rr3 || op.src == rr2 || op.src == rr3,
+            IaddRs | IaddM | IsubR | IsubM | ImulR | ImulM | ImulhR | ImulhM | IsmulhR | IsmulhM | ImulRcp
+            | InegR | IxorR | IxorM | IrorR | IrolR => op.dst == rr2 || op.dst == rr3,
+            _ => false,
+        };
+        if writes_rr {
+            last_hazard = Some(i);
+        }
+    }
+    let early_prefetch_after = match last_hazard {
+        Some(idx) if idx + 8 < PROGRAM_SIZE => Some(idx),
+        None => Some(0),
+        _ => None,
+    };
+
     Decoded {
         ops, rr, e_mask, a,
         ma: rd32(p, 64) & 0x7fffffc0,
         mx: rd32(p, 80),
         dataset_offset: ((rd32(p, 104) & 0x7ffff) as u64) * 64,
+        early_prefetch_after,
     }
 }
 
@@ -373,7 +434,7 @@ impl Vm {
         match self.engine {
             Engine::Jit => {
                 ctx.dataset = self.dataset as u64 + dec.dataset_offset;
-                let f = self.pj.as_mut().unwrap().patch(&dec);
+                let f = self.pj.as_mut().unwrap().patch_ds(&dec, ctx.dataset);
                 unsafe { f(ctx as *mut JitCtx) };
             }
             Engine::Interp => {
@@ -480,7 +541,7 @@ impl Vm2 {
             let db = decode(&prog[1]);
             setup_ctx(&mut self.ctx.a, &da, self.scratch[0].ptr(), self.dataset, self.iterations);
             setup_ctx(&mut self.ctx.b, &db, self.scratch[1].ptr(), self.dataset, self.iterations);
-            let f = self.pj.patch_pair(&da, &db);
+            let f = self.pj.patch_pair_ds(&da, &db, self.ctx.a.dataset, self.ctx.b.dataset);
             unsafe { f(&mut self.ctx.a as *mut JitCtx) };
             pack_ctx(&self.ctx.a, &mut rf[0]);
             pack_ctx(&self.ctx.b, &mut rf[1]);

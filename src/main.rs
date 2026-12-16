@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 mod aes;
 mod argon2;
 mod asm;

@@ -134,8 +134,46 @@ unsafe fn fill1r(state: &mut [u8; 64], out: &mut [u8]) {
 }
 
 /// AesGenerator4R: fill `out` from a copy of `state`.
+/// Uses 256-bit VAES (YMM) dual-lane 4-round AES when supported, else 128-bit AES-NI.
 pub fn fill_aes_4rx4(state: &[u8; 64], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("vaes") && is_x86_feature_detected!("avx2") {
+            unsafe { fill4r_vaes(state, out); }
+            return;
+        }
+    }
     unsafe { fill4r(state, out) }
+}
+
+#[target_feature(enable = "vaes,avx2,aes,sse2")]
+unsafe fn fill4r_vaes(state: &[u8; 64], out: &mut [u8]) {
+    let k = [
+        _mm256_set_m128i(kk(&GEN4R[4]), kk(&GEN4R[0])),
+        _mm256_set_m128i(kk(&GEN4R[5]), kk(&GEN4R[1])),
+        _mm256_set_m128i(kk(&GEN4R[6]), kk(&GEN4R[2])),
+        _mm256_set_m128i(kk(&GEN4R[7]), kk(&GEN4R[3])),
+    ];
+    let sp = state.as_ptr() as *const __m128i;
+    let s0 = _mm_loadu_si128(sp);
+    let s1 = _mm_loadu_si128(sp.add(1));
+    let s2 = _mm_loadu_si128(sp.add(2));
+    let s3 = _mm_loadu_si128(sp.add(3));
+    let mut v_dec = _mm256_set_m128i(s2, s0);
+    let mut v_enc = _mm256_set_m128i(s3, s1);
+    let mut p = out.as_mut_ptr() as *mut __m128i;
+    let end = p.add(out.len() / 16);
+    while p < end {
+        for r in 0..4 {
+            v_dec = _mm256_aesdec_epi128(v_dec, k[r]);
+            v_enc = _mm256_aesenc_epi128(v_enc, k[r]);
+        }
+        _mm_storeu_si128(p, _mm256_castsi256_si128(v_dec));
+        _mm_storeu_si128(p.add(1), _mm256_castsi256_si128(v_enc));
+        _mm_storeu_si128(p.add(2), _mm256_extracti128_si256(v_dec, 1));
+        _mm_storeu_si128(p.add(3), _mm256_extracti128_si256(v_enc, 1));
+        p = p.add(4);
+    }
 }
 
 #[target_feature(enable = "aes,sse2")]
@@ -267,5 +305,11 @@ mod tests {
         unsafe { hash1r(&buf_a, &mut h_a); }
         hash_aes_1rx4(&buf_a, &mut h_b);
         assert_eq!(h_a, h_b, "hash1r output mismatch");
+
+        let mut p4_a = vec![0u8; 2176];
+        let mut p4_b = vec![0u8; 2176];
+        unsafe { fill4r(&st_a, &mut p4_a); }
+        fill_aes_4rx4(&st_a, &mut p4_b);
+        assert_eq!(p4_a, p4_b, "fill4r output mismatch");
     }
 }
