@@ -199,3 +199,23 @@ pub fn fill_cache(key: &[u8], mem: &mut [u64], force_scalar: bool) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_permute_matches_scalar_bit_for_bit() {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            let mut a = [0u64; 128];
+            for (i, w) in a.iter_mut().enumerate() {
+                *w = (i as u64).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(0xbf58476d1ce4e5b9);
+            }
+            let mut b = a;
+            permute_scalar(&mut a);
+            unsafe { avx::permute(&mut b); }
+            assert_eq!(a, b, "Argon2d AVX2 permute != scalar permute");
+        }
+    }
+}

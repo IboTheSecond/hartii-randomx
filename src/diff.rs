@@ -1,5 +1,5 @@
-//! Differential testing: JIT vs interpreter on thousands of random programs in all four rounding modes,
-//! plus a dump file that test/native-diff.mjs checks against the BigInt reference VM.
+//! Differential testing: x86-64 JIT (1-way + 2-way interleaved, all 4 Opts variants) vs pass-free reference interpreter
+//! across thousands of random programs in all four IEEE-754 rounding modes.
 use crate::aes::*;
 use crate::blake2b::*;
 use crate::mem::Region;
@@ -14,7 +14,7 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Synthetic 'dataset': 64-bit word j is splitmix(j). The JS oracle computes the same function.
+/// Synthetic 2.18 GiB dataset: 64-bit word j is splitmix(j).
 pub fn synthetic_dataset() -> Region {
     let r = Region::new(crate::dataset::DATASET_BYTES, false).unwrap();
     let words = crate::dataset::DATASET_BYTES / 8;
@@ -60,8 +60,8 @@ pub fn cmd_diff(args: &[String]) -> i32 {
         args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(d)
     };
     let cases = get("--cases", 2000);
-    let js_cases = get("--js-cases", 40);
-    let iters = get("--iters", 24) as u32;
+    let dump_cases = get("--dump-cases", 0);
+    let iters = get("--iters", 24).max(1) as u32;
     let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).cloned();
     let ds = synthetic_dataset();
     let mut vi = Vm::new(Engine::Interp, Some(ds.ptr()), None, true).unwrap();
@@ -85,15 +85,32 @@ pub fn cmd_diff(args: &[String]) -> i32 {
                 }
               }
             }
-            if s < js_cases {
+            if s < dump_cases {
                 dump.push_str(&format!("{} {} {} {} {}\n", s, m, hex(&a.0), hex(&a.1), a.2));
             }
         }
     }
-    println!("interp vs jit: {} programs x 4 rounding modes x {} iterations, {} mismatches (final fprc histogram {:?})", cases, iters, bad, modes_seen);
+    // Also cross-check Vm2 (interleaved 2-way JIT) against pass-free reference interpreter
+    let pair_count = (cases / 10).clamp(1, 50);
+    let mut vi_full = Vm::new(Engine::Interp, Some(ds.ptr()), None, true).unwrap();
+    vi_full.iterations = iters;
+    let mut v2 = Vm2::new(ds.ptr(), true, crate::jit::Opts::default(), false).unwrap();
+    v2.iterations = iters;
+    for p in 0..pair_count {
+        let i0 = case_input(p * 2, 0);
+        let i1 = case_input(p * 2 + 1, 1);
+        let got = v2.hash2([&i0, &i1]);
+        if got[0] != vi_full.hash(&i0) || got[1] != vi_full.hash(&i1) {
+            bad += 1;
+            if bad < 10 {
+                println!("Vm2 interleaved MISMATCH pair {}", p);
+            }
+        }
+    }
+    println!("interp (raw) vs jit (1-way + {} Vm2 pairs): {} programs x 4 rounding modes x {} iterations, {} mismatches (final fprc histogram {:?})", pair_count, cases, iters, bad, modes_seen);
     if let Some(p) = out {
         std::fs::File::create(&p).unwrap().write_all(dump.as_bytes()).unwrap();
-        println!("wrote {} reference lines to {}", js_cases * 4, p);
+        println!("wrote {} reference lines to {}", dump_cases * 4, p);
     }
     if bad == 0 { 0 } else { 1 }
 }

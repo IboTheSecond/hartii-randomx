@@ -1,14 +1,35 @@
 # Changelog
 
+## 1.3.0 (2026-12-18) — Stratum Hardening, Dataset Memory Reuse, L3-Aware Threading & Built-In CI Vector/JIT Suite
+- **Stratum reliability, timeouts & hostile-input bounds (`src/stratum.rs`, `src/json.rs`, `src/main.rs`, `src/miner.rs`):**
+  - Added explicit TCP connect (10 s), login handshake (15 s), socket write (10 s), reader tick (2 s), unanswered submit/keepalive RPC reply (30 s), and pool idle silence (90 s) timeouts so silent or half-open pools trigger clean reconnects instead of hanging login or swallowing shares.
+  - Added a chunk-safe 64 KiB (`MAX_LINE_BYTES`) line-length cap in Stratum login and reader loops and a 32-level (`MAX_DEPTH`) recursion cap in `json::parse` to prevent OOM and thread stack-overflow aborts on hostile plain-TCP input.
+  - Added `session_gen` generation IDs to `Job` and `Share` and paused workers via `Miner::clear_job()` whenever disconnected, preventing old-session stale shares from being submitted under reused `job_id`s after reconnects and avoiding wasted CPU hashing during pool outages.
+  - Reset exponential reconnect backoff (2 s to 60 s) only after a session proves stable (`>= 30 s` with a valid job or confirmed share/keepalive RPC reply) so instant-disconnect pools are not hammered every 2 s, and sliced backoff sleeps to honor `--minutes`.
+  - Sanitized untrusted pool strings (`json::sanitize_terminal`) before printing to terminal logs, validated job blob bounds (`>= 43` bytes, non-zero 32-bit/64-bit targets, non-empty `seed_hash`), fixed login `agent` version reporting (`hartii-rx/1.3.0`), and tightened CLI flag/subcommand validation.
+- **Live `/status` atomics, accurate `large_pages` & clean VM fallback (`src/status.rs`, `src/mem.rs`, `src/miner.rs`):**
+  - Upgraded `/status` (`LiveStatus`) to serve live atomic counters (`uptime_sec`, `connected`, `total_hashes`, `active_workers`, `hashrate`, `accepted`, `rejected`, `reconnects`, `height`, `difficulty`, `large_pages`) without freezing while the main thread builds datasets or sleeps in backoff.
+  - Wired `Miner::large_pages()` into `/status` (fixing hardcoded `false`) and fixed Linux Transparent Huge Pages reporting in `src/mem.rs` to check `/sys/kernel/mm/transparent_hugepage/enabled` (`[always]`/`[madvise]` vs `[never]`) and verify faulted-in `AnonHugePages` in `/proc/self/smaps`.
+  - Added automatic `ways=2 -> ways=1` single-scratchpad VM fallback when 2-way worker initialization fails, dense worker rank assignment on partial startup, and a clean non-zero error exit if zero worker VMs can start.
+- **Dataset memory reuse, L3-aware thread sizing & W^X hardening (`src/miner.rs`, `src/mem.rs`, `src/main.rs`, `src/jit.rs`, `src/vm.rs`, `src/dataset.rs`):**
+  - Reused the allocated 2.18 GiB `Dataset` `Region` in place across RandomX seed-hash changes instead of freeing and reallocating, preventing silent degradation from 2 MiB huge pages to 4 KiB pages over days of uptime, and built datasets across all logical CPUs by default.
+  - Added OS L3 cache discovery (`GetLogicalProcessorInformationEx(RelationCache)` on Windows, deduplicated sysfs `cache/index*` on Linux) so `--threads auto` and `hartii-rx tune threads` respect the RandomX 2 MiB L3 cache per thread rule.
+  - Added a multi-thread W^X vs `--rwx` contention A/B benchmark in `hartii-rx tune jit` to measure cross-core `VirtualProtect`/`mprotect` and TLB shootdown overhead at full worker thread count.
+  - Tightened `ItemJit` (`CodeBuf`) from permanent `RWX` to write-once `RW -> RX` (`W^X`), checked protection-flip return codes, split `vm::decode_raw` from `vm::decode` so the reference interpreter oracle is independent of compiler passes, and removed raw-pointer aliasing/provenance hazards in `Vm::hash`, `Vm2::hash2`, and `Dataset::build`.
+- **Built-in `cargo test` CI coverage & docs (`src/*.rs`, `Cargo.toml`, `README.md`):**
+  - Wired 35 unit and sparse-dataset JIT tests directly into `cargo test` (~5 s runtime on Windows and Linux CI): official `tevador/RandomX` vectors (`a`–`c` + `1f` `ISUB_R` 31-byte key edge case in light & full x86-64 JIT + `Vm2`), `AesGenerator1R`, 10 `SuperscalarHash` generator hashes, Argon2d cache words & AVX2/scalar parity, Win64/SysV JIT-vs-`decode_raw` differential parity across all 4 rounding modes, MXCSR preservation, JSON/Stratum bounds, and version/docs drift fences.
+  - Declared `rust-version = "1.89"` MSRV in `Cargo.toml`, documented Windows `+stable-x86_64-pc-windows-gnu` builds, GitHub Release binaries, and Windows/Linux 2 MiB huge-page setup in `README.md`, and corrected 1.2.0's early-prefetch frequency description to measured values (~14% of programs, mean ~12 instructions ahead of loop tail).
+- **Ideas not done:** dual-mapped RW+RX shared-section JIT buffer (`CreateFileMappingW` / `memfd_create`) to eliminate W^X flips without `--rwx`, fused `hashAndFillAes1Rx4` single-pass scratchpad hash+fill across consecutive nonces, next-iteration scratchpad prefetch in JIT loop tail, Windows >64-CPU multi-processor-group & per-NUMA-node dataset allocation, and native TLS Stratum without external crates.
+
 ## 1.2.0 (2026-12-16) — Self-Modifying JIT Compiler Passes, Full 256-Bit VAES 1R/4R & Linux HugePages
 - **x86-64 JIT compiler optimizations (`src/vm.rs`, `src/jit.rs`):**
   - **Dead-`CFROUND` Elimination:** statically eliminates redundant `ldmxcsr` pipeline-serializing stalls when followed by another unconditional `CFROUND` prior to any rounding-sensitive FP instruction.
-  - **Speculative Early DRAM Prefetch:** schedules next-iteration dataset cache-line prefetch immediately after the final `Cbranch` / write to `readReg2`/`readReg3` (~40–120 instructions ahead of the loop tail), adding ~35–45% DRAM latency-hiding lead time.
+  - **Speculative Early DRAM Prefetch:** schedules next-iteration dataset cache-line prefetch after the final `Cbranch` / write to `readReg2`/`readReg3` (fires in ~14% of programs, mean ~12 instructions ahead of the loop tail).
   - **Self-Modifying Baked 64-Bit Dataset Immediate:** patches `dataset_base + dataset_offset` directly as a 64-bit immediate into the JIT machine code (`patch_ds` / `patch_pair_ds`), eliminating 16,384 context memory loads per hash.
   - **Software-Pipelined `SuperscalarHash` (`build_item_jit`):** prefetches L1 cache line for `item + 2` at loop entry (~6.4 s full 2.18 GiB dataset build on i7-1255U).
 - **256-bit VAES (`AVX2`) `AesGenerator4R` (`src/aes.rs`):** upgraded `fill_aes_4rx4` (17.4 KiB bytecode generation per hash) to dual-lane YMM VAES, halving AES round instruction count with bit-exact SSE parity test.
 - **Linux 2 MiB Huge Pages & Hybrid P/E-Core Topology (`src/mem.rs`):** added `MAP_HUGETLB` + unprivileged 2 MiB-aligned `MADV_HUGEPAGE` THP allocation, `/sys/devices/system/cpu` `core_id` + `cpu_capacity` hybrid P-core sorting, `sched_setaffinity`, and `nice`.
-- Verified bit-for-bit across all official `tevador/RandomX` vectors, 3,000 dataset items, 300 interleaved pairs, and 2,000 differential JIT fuzz runs (`500` programs × `4` IEEE-754 rounding modes, `0` mismatches).
+- Verified bit-for-bit across official `tevador/RandomX` vectors (`a`–`e`), 3,000 dataset items, 150 interleaved pairs, and differential JIT fuzz runs (`0` mismatches).
 
 ## 1.0.0 (2026-12-15) — Pure Rust, Zero JavaScript
 - Replaced the entire JavaScript/Node/WASM codebase with the standalone pure-Rust `hartii-rx` crate at the repository root (zero external crates, `std` only, MIT).

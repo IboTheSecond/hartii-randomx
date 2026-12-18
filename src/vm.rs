@@ -74,7 +74,8 @@ fn rd32(p: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(p[o..o + 4].try_into().unwrap())
 }
 
-pub fn decode(p: &[u8]) -> Decoded {
+/// Spec-literal program decode with NO compiler passes (used by the reference interpreter oracle).
+pub fn decode_raw(p: &[u8]) -> Decoded {
     let lut = lut();
     let mut a = [[0u64; 2]; 4];
     for e in 0..8 {
@@ -159,12 +160,23 @@ pub fn decode(p: &[u8]) -> Decoded {
         }
         ops[i] = o;
     }
+    Decoded {
+        ops,
+        rr,
+        e_mask,
+        a,
+        ma: rd32(p, 64) & 0x7fffffc0,
+        mx: rd32(p, 80),
+        dataset_offset: ((rd32(p, 104) & 0x7ffff) as u64) * 64,
+        early_prefetch_after: None,
+    }
+}
 
+/// Apply JIT optimization passes (dead-CFROUND elimination + early dataset prefetch scheduling).
+pub fn optimize_decoded(dec: &mut Decoded) {
     // Compiler Pass 1: Dead Cfround Elimination.
-    // If a Cfround is followed by another unconditional Cfround before any rounding-sensitive FP instruction
-    // and with no Cbranch or branch landing target in between, its serializing ldmxcsr is 100% dead.
     let mut branch_targets = [false; PROGRAM_SIZE + 1];
-    for op in &ops {
+    for op in &dec.ops {
         if op.kind == Cbranch {
             let t = (op.aux + 1) as usize;
             if t <= PROGRAM_SIZE {
@@ -173,7 +185,7 @@ pub fn decode(p: &[u8]) -> Decoded {
         }
     }
     for i in 0..PROGRAM_SIZE {
-        if ops[i].kind != Cfround {
+        if dec.ops[i].kind != Cfround {
             continue;
         }
         let mut dead = false;
@@ -181,7 +193,7 @@ pub fn decode(p: &[u8]) -> Decoded {
             if branch_targets[j] {
                 break;
             }
-            match ops[j].kind {
+            match dec.ops[j].kind {
                 Cfround => {
                     dead = true;
                     break;
@@ -191,15 +203,14 @@ pub fn decode(p: &[u8]) -> Decoded {
             }
         }
         if dead {
-            ops[i].kind = Nop;
+            dec.ops[i].kind = Nop;
         }
     }
 
     // Compiler Pass 2: Early Dataset Prefetch Scheduling.
-    // Find the last instruction that either branches (Cbranch) or writes integer registers rr[2] / rr[3].
-    let (rr2, rr3) = (rr[2], rr[3]);
+    let (rr2, rr3) = (dec.rr[2], dec.rr[3]);
     let mut last_hazard: Option<usize> = None;
-    for (i, op) in ops.iter().enumerate() {
+    for (i, op) in dec.ops.iter().enumerate() {
         let writes_rr = match op.kind {
             Cbranch => true,
             IswapR => op.dst == rr2 || op.dst == rr3 || op.src == rr2 || op.src == rr3,
@@ -211,19 +222,17 @@ pub fn decode(p: &[u8]) -> Decoded {
             last_hazard = Some(i);
         }
     }
-    let early_prefetch_after = match last_hazard {
+    dec.early_prefetch_after = match last_hazard {
         Some(idx) if idx + 8 < PROGRAM_SIZE => Some(idx),
         None => Some(0),
         _ => None,
     };
+}
 
-    Decoded {
-        ops, rr, e_mask, a,
-        ma: rd32(p, 64) & 0x7fffffc0,
-        mx: rd32(p, 80),
-        dataset_offset: ((rd32(p, 104) & 0x7ffff) as u64) * 64,
-        early_prefetch_after,
-    }
+pub fn decode(p: &[u8]) -> Decoded {
+    let mut dec = decode_raw(p);
+    optimize_decoded(&mut dec);
+    dec
 }
 
 // ---------- reference interpreter (also the fallback when no executable memory is available) ----------
@@ -263,6 +272,8 @@ unsafe fn f_sqrt(a: __m128d) -> __m128d {
 pub enum Src<'a> {
     Full(*const u8),
     Light(&'a Cache),
+    #[cfg(test)]
+    Callback(&'a dyn Fn(u64) -> [u64; 8]),
 }
 
 /// Run one decoded program on the context's register state (interpreter). Same contract as the JIT.
@@ -352,6 +363,11 @@ pub unsafe fn interp_run(dec: &Decoded, ctx: &mut JitCtx, src: &Src) {
                 c.item((dec.dataset_offset + ma as u64) >> 6, &mut it);
                 for i in 0..8 { r[i] ^= it[i]; }
             }
+            #[cfg(test)]
+            Src::Callback(cb) => {
+                let it = cb((dec.dataset_offset + ma as u64) >> 6);
+                for i in 0..8 { r[i] ^= it[i]; }
+            }
         }
         std::mem::swap(&mut mx, &mut ma);
         for i in 0..8 { (sp.add((sp1 + 8 * i as u32) as usize) as *mut u64).write_unaligned(r[i]); }
@@ -419,8 +435,13 @@ impl Vm {
     }
 
     /// Prepare the context for a program and run it (state r = 0, a from the program).
+    /// `Engine::Interp` intentionally uses pass-free `decode_raw` so differential testing verifies compiler passes too.
     pub fn run_program(&mut self, prog: &[u8]) {
-        let dec = decode(prog);
+        assert!(self.iterations > 0, "iterations must be >= 1");
+        let dec = match self.engine {
+            Engine::Jit => decode(prog),
+            Engine::Interp => decode_raw(prog),
+        };
         let ctx = &mut *self.ctx;
         ctx.r = [0; 8];
         ctx.a = unsafe { std::mem::transmute(dec.a) };
@@ -469,8 +490,10 @@ pub fn pack_ctx(c: &JitCtx, out: &mut [u8; 256]) {
 impl Vm {
     pub fn hash(&mut self, input: &[u8]) -> [u8; 32] {
         let mut state = blake2b64(input);
-        let sp = unsafe { std::slice::from_raw_parts_mut(self.scratch.ptr(), SCRATCH_BYTES) };
-        fill_aes_1rx4(&mut state, sp);
+        {
+            let sp = unsafe { std::slice::from_raw_parts_mut(self.scratch.ptr(), SCRATCH_BYTES) };
+            fill_aes_1rx4(&mut state, sp);
+        }
         self.ctx.fprc = 0;
         let mut prog = [0u8; PROGRAM_BYTES];
         let mut rf = [0u8; 256];
@@ -483,7 +506,10 @@ impl Vm {
             }
         }
         let mut a = [0u8; 64];
-        hash_aes_1rx4(sp, &mut a);
+        {
+            let sp = unsafe { std::slice::from_raw_parts(self.scratch.ptr(), SCRATCH_BYTES) };
+            hash_aes_1rx4(sp, &mut a);
+        }
         rf[192..].copy_from_slice(&a);
         blake2b32(&rf)
     }
@@ -525,6 +551,7 @@ impl Vm2 {
     }
 
     pub fn hash2(&mut self, input: [&[u8]; 2]) -> [[u8; 32]; 2] {
+        assert!(self.iterations > 0, "iterations must be >= 1");
         let mut state = [blake2b64(input[0]), blake2b64(input[1])];
         for h in 0..2 {
             let sp = unsafe { std::slice::from_raw_parts_mut(self.scratch[h].ptr(), SCRATCH_BYTES) };
@@ -542,7 +569,7 @@ impl Vm2 {
             setup_ctx(&mut self.ctx.a, &da, self.scratch[0].ptr(), self.dataset, self.iterations);
             setup_ctx(&mut self.ctx.b, &db, self.scratch[1].ptr(), self.dataset, self.iterations);
             let f = self.pj.patch_pair_ds(&da, &db, self.ctx.a.dataset, self.ctx.b.dataset);
-            unsafe { f(&mut self.ctx.a as *mut JitCtx) };
+            unsafe { f((&mut *self.ctx as *mut PairCtx).cast::<JitCtx>()) };
             pack_ctx(&self.ctx.a, &mut rf[0]);
             pack_ctx(&self.ctx.b, &mut rf[1]);
             if chain < PROGRAM_COUNT - 1 {
@@ -559,5 +586,349 @@ impl Vm2 {
             out[h] = blake2b32(&rf[h]);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::DATASET_BYTES;
+    use crate::superscalar::{self, Blake2Generator};
+    use crate::vectors::*;
+
+    /// Sparse-committed 2.18 GiB virtual dataset for fast CI tests: reserves the 2.18 GiB address
+    /// space with 0 bytes of physical commit and commits only the 4 KiB pages of items actually touched!
+    struct SparseDataset {
+        ptr: *mut u8,
+        #[cfg(unix)]
+        mapped_len: usize,
+    }
+    impl SparseDataset {
+        fn new() -> Self {
+            #[cfg(windows)]
+            unsafe {
+                use crate::mem::sys;
+                let p = sys::VirtualAlloc(std::ptr::null_mut(), DATASET_BYTES, sys::MEM_RESERVE, sys::PAGE_READWRITE);
+                assert!(!p.is_null(), "VirtualAlloc MEM_RESERVE 2.18 GiB failed");
+                SparseDataset { ptr: p as *mut u8 }
+            }
+            #[cfg(unix)]
+            unsafe {
+                use crate::mem::unix;
+                let mapped = (DATASET_BYTES + 4095) & !4095;
+                let p = unix::mmap(
+                    std::ptr::null_mut(),
+                    mapped,
+                    unix::PROT_READ | unix::PROT_WRITE,
+                    unix::MAP_PRIVATE | unix::MAP_ANON,
+                    -1,
+                    0,
+                );
+                assert!(p != unix::MAP_FAILED && !p.is_null(), "mmap 2.18 GiB failed");
+                SparseDataset { ptr: p as *mut u8, mapped_len: mapped }
+            }
+        }
+        fn write_item(&self, idx: u64, words: &[u64; 8]) {
+            let byte_off = idx as usize * 64;
+            assert!(byte_off + 64 <= DATASET_BYTES);
+            #[cfg(windows)]
+            unsafe {
+                use crate::mem::sys;
+                let page_off = byte_off & !4095;
+                let page_end = ((byte_off + 64 + 4095) & !4095).min(DATASET_BYTES);
+                let ok = sys::VirtualAlloc(
+                    self.ptr.add(page_off) as *mut _,
+                    page_end - page_off,
+                    sys::MEM_COMMIT,
+                    sys::PAGE_READWRITE,
+                );
+                assert!(!ok.is_null(), "VirtualAlloc MEM_COMMIT page failed");
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, self.ptr.add(byte_off), 64);
+            }
+        }
+        fn ptr(&self) -> *const u8 {
+            self.ptr
+        }
+    }
+    impl Drop for SparseDataset {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            unsafe {
+                crate::mem::sys::VirtualFree(self.ptr as *mut _, 0, crate::mem::sys::MEM_RELEASE);
+            }
+            #[cfg(unix)]
+            unsafe {
+                crate::mem::unix::munmap(self.ptr as *mut _, self.mapped_len);
+            }
+        }
+    }
+
+    fn splitmix_item(idx: u64) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        for w in 0..8u64 {
+            let mut z = (idx * 8 + w).wrapping_add(0x9e3779b97f4a7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            out[w as usize] = z ^ (z >> 31);
+        }
+        out
+    }
+
+    /// Record dataset item indices read by one program run and populate them in `sparse` via `gen_item`.
+    fn populate_program_items(prog: &[u8], sp_init: &[u8], fprc: u32, iters: u32, sparse: &SparseDataset, gen_item: impl Fn(u64) -> [u64; 8]) -> ([u8; 256], Vec<u8>, u32) {
+        let dec = decode_raw(prog);
+        let sp_reg = Region::new(SCRATCH_BYTES, false).unwrap();
+        let sp_slice = unsafe { std::slice::from_raw_parts_mut(sp_reg.ptr(), SCRATCH_BYTES) };
+        sp_slice.copy_from_slice(sp_init);
+        let mut ctx: Box<JitCtx> = Box::new(unsafe { std::mem::zeroed() });
+        ctx.r = [0; 8];
+        ctx.a = unsafe { std::mem::transmute(dec.a) };
+        ctx.ma = dec.ma as u64;
+        ctx.mx = dec.mx as u64;
+        ctx.scratch = sp_reg.ptr() as u64;
+        ctx.iter = iters;
+        ctx.fprc = fprc;
+        ctx.mask_and = [0x00ff_ffff_ffff_ffff; 2];
+        ctx.mask_or = dec.e_mask;
+        ctx.scal = [0x80F0_0000_0000_0000; 2];
+        let cb = |idx: u64| -> [u64; 8] {
+            let words = gen_item(idx);
+            sparse.write_item(idx, &words);
+            words
+        };
+        unsafe {
+            let src = Src::Callback(&cb);
+            interp_run(&dec, &mut ctx, &src);
+        }
+        // Commit final prefetched item (`ctx.ma` holds post-swap next-iteration address)
+        let final_idx = (dec.dataset_offset + ctx.ma) >> 6;
+        let final_words = gen_item(final_idx);
+        sparse.write_item(final_idx, &final_words);
+        let mut rf = [0u8; 256];
+        pack_ctx(&ctx, &mut rf);
+        (rf, sp_slice.to_vec(), ctx.fprc)
+    }
+
+    /// Populate all dataset items accessed by a full 8-program RandomX hash of `input` using `cache`.
+    fn populate_hash_items(input: &[u8], cache: &Cache, sparse: &SparseDataset) -> [u8; 32] {
+        let mut state = blake2b64(input);
+        let mut sp = vec![0u8; SCRATCH_BYTES];
+        fill_aes_1rx4(&mut state, &mut sp);
+        let mut fprc = 0u32;
+        let mut prog = [0u8; PROGRAM_BYTES];
+        let mut rf = [0u8; 256];
+        for chain in 0..PROGRAM_COUNT {
+            fill_aes_4rx4(&state, &mut prog);
+            let (out_rf, out_sp, out_fprc) = populate_program_items(&prog, &sp, fprc, ITERATIONS, sparse, |idx| {
+                let mut words = [0u64; 8];
+                cache.item(idx, &mut words);
+                words
+            });
+            rf = out_rf;
+            sp = out_sp;
+            fprc = out_fprc;
+            if chain < PROGRAM_COUNT - 1 {
+                state = blake2b64(&rf);
+            }
+        }
+        let mut a = [0u8; 64];
+        hash_aes_1rx4(&sp, &mut a);
+        rf[192..].copy_from_slice(&a);
+        blake2b32(&rf)
+    }
+
+    #[test]
+    fn jit_and_vm2_match_raw_interpreter_across_rounding_modes_and_preserve_mxcsr() {
+        if !has_aesni() { return; }
+        let sparse = SparseDataset::new();
+        let iters = 16u32;
+
+        // Collect 16 diverse programs: 8 random + 4 where dead-CFROUND fires + 4 where early-prefetch fires
+        let mut progs: Vec<[u8; PROGRAM_BYTES]> = Vec::with_capacity(16);
+        let mut p = [0u8; PROGRAM_BYTES];
+        for k in 0..8u64 {
+            let st = blake2b64(&format!("ci-diff-{}", k).into_bytes());
+            fill_aes_4rx4(&st, &mut p);
+            progs.push(p);
+        }
+        let (mut got_cf, mut got_ep) = (0usize, 0usize);
+        let mut scan = 0u64;
+        while (got_cf < 4 || got_ep < 4) && scan < 20_000 {
+            let st = blake2b64(&(scan ^ 0xC0FF_EE00_0000).to_le_bytes());
+            scan += 1;
+            fill_aes_4rx4(&st, &mut p);
+            let raw_cf = (0..256).filter(|&i| p[128 + 8 * i] == 239).count();
+            let opt = decode(&p);
+            let opt_cf = opt.ops.iter().filter(|o| o.kind == Kind::Cfround).count();
+            if got_cf < 4 && opt_cf < raw_cf {
+                progs.push(p);
+                got_cf += 1;
+            } else if got_ep < 4 && opt.early_prefetch_after.is_some() {
+                progs.push(p);
+                got_ep += 1;
+            }
+        }
+
+        let mut vj_variants: Vec<Vm> = vec![
+            Vm::with_opts(Engine::Jit, Some(sparse.ptr()), None, true, Opts { swap_movs: true, mxcsr_skip: true, prefetch: 1 }, false).unwrap(),
+            Vm::with_opts(Engine::Jit, Some(sparse.ptr()), None, false, Opts { swap_movs: false, mxcsr_skip: false, prefetch: 0 }, false).unwrap(),
+            Vm::with_opts(Engine::Jit, Some(sparse.ptr()), None, true, Opts { swap_movs: true, mxcsr_skip: false, prefetch: 2 }, false).unwrap(),
+            Vm::with_opts(Engine::Jit, Some(sparse.ptr()), None, false, Opts { swap_movs: false, mxcsr_skip: true, prefetch: 3 }, false).unwrap(),
+        ];
+
+        let mut sp_init = vec![0u8; SCRATCH_BYTES];
+        for (idx, prog) in progs.iter().enumerate() {
+            let mut st = blake2b64(&format!("ci-sp-{}", idx).into_bytes());
+            fill_aes_1rx4(&mut st, &mut sp_init);
+            for mode in 0..4u32 {
+                let (exp_rf, exp_sp, exp_fprc) = populate_program_items(prog, &sp_init, mode, iters, &sparse, splitmix_item);
+                let exp_sp_hash = blake2b32(&exp_sp);
+                for (vi, vj) in vj_variants.iter_mut().enumerate() {
+                    vj.scratch_slice().copy_from_slice(&sp_init);
+                    vj.iterations = iters;
+                    vj.ctx.fprc = mode;
+                    vj.run_program(prog);
+                    let mut got_rf = [0u8; 256];
+                    vj.pack_regs(&mut got_rf);
+                    assert_eq!(got_rf, exp_rf, "JIT variant {} reg mismatch on prog {} mode {}", vi, idx, mode);
+                    assert_eq!(vj.ctx.fprc, exp_fprc, "JIT variant {} fprc mismatch on prog {} mode {}", vi, idx, mode);
+                    assert_eq!(blake2b32(vj.scratch_slice()), exp_sp_hash, "JIT variant {} scratch mismatch on prog {} mode {}", vi, idx, mode);
+                }
+            }
+        }
+
+        // Also test Vm2 (2-way interleaved JIT) + caller MXCSR rounding-mode preservation!
+        let in0 = b"vm2-diff-lane-0";
+        let in1 = b"vm2-diff-lane-1";
+        let mut vi = Vm::new(Engine::Interp, Some(sparse.ptr()), None, true).unwrap();
+        vi.iterations = iters;
+        // Materialize dataset items for full 8-program chains of in0 and in1 at `iters`
+        for inp in [&in0[..], &in1[..]] {
+            let mut state = blake2b64(inp);
+            let mut sp = vec![0u8; SCRATCH_BYTES];
+            fill_aes_1rx4(&mut state, &mut sp);
+            let mut fprc = 0u32;
+            let mut pr = [0u8; PROGRAM_BYTES];
+            for ch in 0..PROGRAM_COUNT {
+                fill_aes_4rx4(&state, &mut pr);
+                let (rf, out_sp, out_fp) = populate_program_items(&pr, &sp, fprc, iters, &sparse, splitmix_item);
+                sp = out_sp;
+                fprc = out_fp;
+                if ch < PROGRAM_COUNT - 1 { state = blake2b64(&rf); }
+            }
+        }
+        let h0_exp = vi.hash(in0);
+        let h1_exp = vi.hash(in1);
+
+        let mut vj1 = Vm::new(Engine::Jit, Some(sparse.ptr()), None, true).unwrap();
+        vj1.iterations = iters;
+        let mut vj2 = Vm2::new(sparse.ptr(), true, Opts::default(), false).unwrap();
+        vj2.iterations = iters;
+
+        // Set non-default caller MXCSR (round toward -inf = 0x2000) and verify both Vm and Vm2 preserve it!
+        unsafe {
+            let orig_csr = getcsr();
+            let custom_csr = (orig_csr & !(3 << 13)) | (1 << 13);
+            setcsr(custom_csr);
+            let got0 = vj1.hash(in0);
+            let after_v1 = getcsr();
+            let pair_got = vj2.hash2([in0, in1]);
+            let after_v2 = getcsr();
+            setcsr(orig_csr);
+            assert_eq!(after_v1 & (3 << 13), custom_csr & (3 << 13), "Vm::hash clobbered caller MXCSR rounding mode");
+            assert_eq!(after_v2 & (3 << 13), custom_csr & (3 << 13), "Vm2::hash2 clobbered caller MXCSR rounding mode");
+            assert_eq!(got0, h0_exp, "Vm::hash != Interp");
+            assert_eq!(pair_got[0], h0_exp, "Vm2 lane 0 != Interp");
+            assert_eq!(pair_got[1], h1_exp, "Vm2 lane 1 != Interp");
+        }
+    }
+
+    #[test]
+    fn official_randomx_vectors_light_and_jit() {
+        if !has_aesni() { return; }
+        // 1. Official "test key 000": Argon2d cache words, SuperscalarHash dataset items (ItemJit vs ref),
+        // light-mode end-to-end hashes a, b, c, AND full x86-64 JIT + Vm2 hash2 on official vector a!
+        let cache0 = Arc::new(Cache::new(b"test key 000", false).expect("cache 000"));
+        let words = cache0.words();
+        for (idx, exp) in CACHE_WORDS_000 {
+            assert_eq!(words[idx], exp, "Argon2d cache word {} mismatch", idx);
+        }
+        for (idx, exp) in DATASET_ITEMS_000 {
+            let mut got = [0u64; 8];
+            cache0.item(idx, &mut got);
+            assert_eq!(got[0], exp, "ItemJit dataset item {} word 0 mismatch", idx);
+            let ref_item = superscalar::init_dataset_item_ref(words, &cache0.progs, idx);
+            assert_eq!(got, ref_item, "ItemJit != ref interpreter at item {}", idx);
+        }
+
+        let mut vm_light = Vm::new(Engine::Interp, None, Some(cache0.clone()), true).unwrap();
+        for v in HASH_VECTORS.iter().filter(|v| v.key == "test key 000") {
+            let h = hex(&vm_light.hash(&input_of(v)));
+            assert_eq!(h, v.hash, "official RandomX vector {} light/interp mismatch", v.name);
+        }
+
+        // Materialize sparse dataset for official vector "a" and verify x86-64 Vm(Jit) + Vm2(hash2)!
+        let sparse_a = SparseDataset::new();
+        let vec_a = &HASH_VECTORS[0];
+        let h_a_raw = populate_hash_items(vec_a.input, &cache0, &sparse_a);
+        assert_eq!(hex(&h_a_raw), vec_a.hash, "raw interpreter vector a mismatch");
+        let mut vm_jit = Vm::new(Engine::Jit, Some(sparse_a.ptr()), None, true).unwrap();
+        assert_eq!(hex(&vm_jit.hash(vec_a.input)), vec_a.hash, "full x86-64 JIT vector a mismatch");
+        let mut vm2_jit = Vm2::new(sparse_a.ptr(), true, Opts::default(), false).unwrap();
+        let pair_a = vm2_jit.hash2([vec_a.input, vec_a.input]);
+        assert_eq!(hex(&pair_a[0]), vec_a.hash, "Vm2 lane 0 vector a mismatch");
+        assert_eq!(hex(&pair_a[1]), vec_a.hash, "Vm2 lane 1 vector a mismatch");
+        drop(sparse_a);
+        drop(cache0);
+
+        // 2. Official tevador "Hash test 1f (ISUB_R edge case)" (31-byte binary key) in light AND x86-64 JIT!
+        let key_1f = unhex(KEY_1F_HEX);
+        let in_1f = unhex(INPUT_1F_HEX);
+        let cache_1f = Arc::new(Cache::new(&key_1f, false).expect("cache 1f"));
+        let sparse_1f = SparseDataset::new();
+        let h_1f_raw = populate_hash_items(&in_1f, &cache_1f, &sparse_1f);
+        assert_eq!(hex(&h_1f_raw), HASH_1F, "vector 1f raw/light mismatch");
+        let mut vm_1f_jit = Vm::new(Engine::Jit, Some(sparse_1f.ptr()), None, true).unwrap();
+        assert_eq!(hex(&vm_1f_jit.hash(&in_1f)), HASH_1F, "vector 1f x86-64 JIT mismatch");
+    }
+
+    #[test]
+    fn decode_raw_preserves_dead_cfround_while_decode_eliminates() {
+        let mut prog = [0u8; PROGRAM_BYTES];
+        // Bytecode opcode 239 maps to Cfround (FREQ sum before Cfround = 239, FREQ[Cfround] = 1).
+        // Op 0: Cfround; Op 1: IaddRs (opcode 0); Op 2: Cfround (opcode 239); Op 3: FaddR (opcode 140).
+        prog[128] = 239;
+        prog[128 + 8] = 0;
+        prog[128 + 16] = 239;
+        prog[128 + 24] = 140;
+
+        let raw = decode_raw(&prog);
+        let opt = decode(&prog);
+        assert_eq!(raw.ops[0].kind, Kind::Cfround, "decode_raw must NOT eliminate dead Cfround");
+        assert_eq!(raw.ops[2].kind, Kind::Cfround);
+        assert_eq!(opt.ops[0].kind, Kind::Nop, "decode must eliminate dead Cfround");
+        assert_eq!(opt.ops[2].kind, Kind::Cfround);
+    }
+
+    #[test]
+    fn superscalar_generator_and_reciprocals_match_official_vectors() {
+        for (d, e) in RECIPROCALS {
+            assert_eq!(superscalar::reciprocal(d), e, "reciprocal mismatch for {}", d);
+        }
+        let mut gen = Blake2Generator::new(b"test key 000", 0);
+        for (idx, expected) in SS_PROG_HASHES_000.iter().enumerate() {
+            let p = superscalar::generate(&mut gen);
+            let mut buf = Vec::with_capacity(p.instrs.len() * 8);
+            for ins in &p.instrs {
+                buf.push(ins.opcode as u8);
+                buf.push(ins.dst);
+                buf.push(ins.src);
+                buf.push(ins.mod_);
+                buf.extend_from_slice(&ins.imm32.to_le_bytes());
+            }
+            assert_eq!(hex(&blake2b32(&buf)), *expected, "SuperscalarHash program {} mismatch", idx);
+        }
     }
 }

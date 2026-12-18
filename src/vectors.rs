@@ -20,6 +20,29 @@ pub const RECIPROCALS: [(u32, u64); 7] = [
     (15000001, 10316166306300415204), (3845182035, 10302264209224146340), (0xffffffff, 9223372039002259456),
 ];
 
+/// Official tevador/RandomX "Hash test 1f (ISUB_R edge case)" (31-byte binary key).
+pub const KEY_1F_HEX: &str = "7797373ea4633194640bf8d8c3b66724d6aa7bd2dc20e009df2f8f1710abe8";
+pub const INPUT_1F_HEX: &str = "1010e1eaf8cf067b37b5f0ee031ab23ed1755e090a3af4415830145853e2be3e1f6821fed84dae58d00e00da5214d6c1f2d0622e0abd51f9373d04e0b0f8e6d6514d90689721c4aac5a9bb0d";
+pub const HASH_1F: &str = "78af2a1864c42abce36d2e8983e13df99b2af0ce1362999af09fab004d4435a8";
+
+/// Official tevador/RandomX "AesGenerator1R" test vector (first 32 bytes of 64-byte zero-padded state).
+pub const AES1R_IN_HEX: &str = "6c19536eb2de31b6c0065f7f116e86f960d8af0c57210a6584c3237b9d064dc7";
+pub const AES1R_OUT_HEX: &str = "fa89397dd6ca422513aeadba3f124b5540324c4ad4b6db434394307a17c833ab";
+
+/// Official tevador/RandomX "SuperscalarHash generator" 10 reference program BLAKE2b-256 hashes for ("test key 000", 0).
+pub const SS_PROG_HASHES_000: [&str; 10] = [
+    "d3a4a6623738756f77e6104469102f082eff2a3e60be7ad696285ef7dfc72a61",
+    "f5e7e0bbc7e93c609003d6359208688070afb4a77165a552ff7be63b38dfbc86",
+    "85ed8b11734de5b3e9836641413a8f36e99e89694f419c8cd25c3f3f16c40c5a",
+    "5dd956292cf5d5704ad99e362d70098b2777b2a1730520be52f772ca48cd3bc0",
+    "6f14018ca7d519e9b48d91af094c0f2d7e12e93af0228782671a8640092af9e5",
+    "134be097c92e2c45a92f23208cacd89e4ce51f1009a0b900dbe83b38de11d791",
+    "268f9392c20c6e31371a5131f82bd7713d3910075f2f0468baafaa1abd2f3187",
+    "c668a05fd909714ed4a91e8d96d67b17e44329e88bc71e0672b529a3fc16be47",
+    "99739351315840963011e4c5d8e90ad0bfed3facdcb713fe8f7138fbf01c4c94",
+    "14ab53d61880471f66e80183968d97effd5492b406876060e595fcf9682f9295",
+];
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }

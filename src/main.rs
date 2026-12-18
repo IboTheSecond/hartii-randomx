@@ -27,10 +27,42 @@ fn t(name: &str, ok: bool, fails: &mut u32) {
     if !ok { *fails += 1; }
 }
 
-/// Milestone 1+2 vector gate.
+/// Milestone 1+2 vector gate (full tevador/RandomX suite including 1f ISUB_R edge case, AesGenerator1R, and SuperscalarHash).
 fn cmd_test(args: &[String]) -> i32 {
     let mut fails = 0u32;
     if !aes::has_aesni() { eprintln!("AES-NI/SSE4.1 required"); return 2; }
+    let vaes = is_x86_feature_detected!("vaes") && is_x86_feature_detected!("avx2");
+    let avx2 = is_x86_feature_detected!("avx2");
+    println!("hartii-rx {} vector gate (aes={}, argon2={})", VERSION, if vaes { "vaes-256" } else { "aesni-128" }, if avx2 { "avx2" } else { "scalar" });
+
+    // AesGenerator1R official vector
+    {
+        let mut st = [0u8; 64];
+        st[..32].copy_from_slice(&unhex(AES1R_IN_HEX));
+        let mut out = [0u8; 64];
+        aes::fill_aes_1rx4(&mut st, &mut out);
+        t("AesGenerator1R official vector", hex(&out[..32]) == AES1R_OUT_HEX && hex(&st[..32]) == AES1R_OUT_HEX, &mut fails);
+    }
+
+    // SuperscalarHash generator 10 official program hashes
+    {
+        let mut gen = superscalar::Blake2Generator::new(b"test key 000", 0);
+        let mut ok_ss = 0usize;
+        for exp in SS_PROG_HASHES_000 {
+            let p = superscalar::generate(&mut gen);
+            let mut buf = Vec::with_capacity(p.instrs.len() * 8);
+            for ins in &p.instrs {
+                buf.push(ins.opcode as u8);
+                buf.push(ins.dst);
+                buf.push(ins.src);
+                buf.push(ins.mod_);
+                buf.extend_from_slice(&ins.imm32.to_le_bytes());
+            }
+            if hex(&blake2b::blake2b32(&buf)) == exp { ok_ss += 1; }
+        }
+        t("10 SuperscalarHash generator program hashes", ok_ss == SS_PROG_HASHES_000.len(), &mut fails);
+    }
+
     for (d, e) in superscalar_recips() { t(&format!("reciprocal {}", d), superscalar::reciprocal(d) == e, &mut fails); }
     let engines: Vec<Engine> = if args.iter().any(|a| a == "--interp-only") { vec![Engine::Interp] } else { vec![Engine::Interp, Engine::Jit] };
     for key in ["test key 000", "test key 001"] {
@@ -65,7 +97,7 @@ fn cmd_test(args: &[String]) -> i32 {
             t(&format!("hash {} light/interp ({} ms)", v.name, t1.elapsed().as_millis()), h == v.hash, &mut fails);
         }
         if engines.contains(&Engine::Jit) {
-            let ds = Dataset::new(false).unwrap();
+            let mut ds = Dataset::new(false).unwrap();
             let t0 = std::time::Instant::now();
             let n = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4);
             ds.build(&cache, n, &[]);
@@ -105,6 +137,28 @@ fn cmd_test(args: &[String]) -> i32 {
             }
         }
     }
+    // Official "Hash test 1f (ISUB_R edge case)" (31-byte binary key)
+    {
+        let key_1f = unhex(KEY_1F_HEX);
+        let in_1f = unhex(INPUT_1F_HEX);
+        let t0 = std::time::Instant::now();
+        let cache_1f = Arc::new(Cache::new(&key_1f, false).unwrap());
+        println!("cache for 1f (31-byte key) built in {:.2} s", t0.elapsed().as_secs_f64());
+        let mut vm = Vm::new(Engine::Interp, None, Some(cache_1f.clone()), true).unwrap();
+        let t1 = std::time::Instant::now();
+        let h = hex(&vm.hash(&in_1f));
+        t(&format!("hash 1f (ISUB_R edge case) light/interp ({} ms)", t1.elapsed().as_millis()), h == HASH_1F, &mut fails);
+        if engines.contains(&Engine::Jit) {
+            let mut ds = Dataset::new(false).unwrap();
+            let n = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4);
+            ds.build(&cache_1f, n, &[]);
+            let mut vj = Vm::new(Engine::Jit, Some(ds.ptr()), None, true).unwrap();
+            t("hash 1f full/jit wx=true", hex(&vj.hash(&in_1f)) == HASH_1F, &mut fails);
+            let mut v2 = Vm2::new(ds.ptr(), true, jit::Opts::default(), false).unwrap();
+            let o = v2.hash2([&in_1f, &in_1f]);
+            t("hash2 [1f, 1f] interleaved", hex(&o[0]) == HASH_1F && hex(&o[1]) == HASH_1F, &mut fails);
+        }
+    }
     println!("{}", if fails == 0 { "all vectors pass".to_string() } else { format!("{} FAILED", fails) });
     if fails == 0 { 0 } else { 1 }
 }
@@ -112,7 +166,7 @@ fn cmd_test(args: &[String]) -> i32 {
 fn superscalar_recips() -> Vec<(u32, u64)> { RECIPROCALS.to_vec() }
 
 
-struct Args {
+pub(crate) struct Args {
     cmd: String,
     kv: std::collections::HashMap<String, String>,
 }
@@ -123,7 +177,9 @@ impl Args {
         let mut i = 0;
         while i < argv.len() {
             let a = &argv[i];
-            if let Some(k) = a.strip_prefix("--") {
+            if a == "-h" || a == "--help" {
+                kv.insert("help".to_string(), "1".into());
+            } else if let Some(k) = a.strip_prefix("--") {
                 if ["tls", "full", "light", "solo", "no-large-pages", "no-governor", "rwx", "interp-only", "per-core", "no-pin", "no-swap-movs", "no-mxcsr-skip", "large-scratch"].contains(&k) {
                     kv.insert(k.to_string(), "1".into());
                 } else {
@@ -152,14 +208,83 @@ fn tune_file_ways() -> Option<usize> {
     s.lines().find_map(|l| l.strip_prefix("ways=")?.trim().parse().ok())
 }
 
+/// Auto thread selection respecting the RandomX 2 MiB L3 cache per thread rule unless overridden by `hartii-rx.tune`.
+pub fn auto_thread_count(phys: usize, logical: usize, reserve: usize, l3_bytes: Option<usize>, tune_threads: Option<usize>) -> usize {
+    let cap = logical.saturating_sub(reserve).max(1);
+    if let Some(t) = tune_threads {
+        return t.min(cap).max(1);
+    }
+    let base = phys.saturating_sub(reserve).max(1).min(cap);
+    match l3_bytes {
+        Some(l3) if l3 > 0 => {
+            let l3_threads = (l3 / SCRATCH_BYTES).max(1);
+            base.min(l3_threads).max(1)
+        }
+        _ => base,
+    }
+}
+
+/// Thread counts probed by `hartii-rx tune threads`, including L3 / 2 MiB (1-way) and L3 / 4 MiB (2-way) cache-fit points.
+pub fn tune_thread_candidates(phys: usize, logical: usize, reserve: usize, l3_bytes: Option<usize>) -> Vec<usize> {
+    let logical = logical.max(1);
+    let mut cands = vec![
+        phys.saturating_sub(reserve).clamp(1, logical),
+        phys.clamp(1, logical),
+        logical.saturating_sub(reserve).clamp(1, logical),
+        logical,
+    ];
+    if let Some(l3) = l3_bytes.filter(|&b| b > 0) {
+        let l3_1w = (l3 / SCRATCH_BYTES).clamp(1, logical);
+        let l3_2w = (l3 / (2 * SCRATCH_BYTES)).clamp(1, logical);
+        cands.push(l3_1w);
+        cands.push(l3_2w);
+        cands.push(l3_1w.saturating_sub(1).max(1));
+        cands.push((l3_1w + 1).min(logical));
+    }
+    cands.sort();
+    cands.dedup();
+    cands
+}
+
+pub(crate) fn validate_cli_args(a: &Args) -> Result<(), String> {
+    if let Some(p) = a.get("http-port") {
+        let port = p.parse::<u16>().map_err(|_| format!("invalid --http-port {:?} (must be 1..65535)", p))?;
+        if port == 0 {
+            return Err("invalid --http-port 0 (must be 1..65535)".into());
+        }
+    }
+    if let Some(t) = a.get("threads") {
+        if t != "auto" {
+            let n = t.parse::<usize>().map_err(|_| format!("invalid --threads {:?} (use 'auto' or an integer >= 1)", t))?;
+            if n == 0 {
+                return Err("invalid --threads 0 (must be >= 1)".into());
+            }
+        }
+    }
+    if let Some(m) = a.get("minutes") {
+        m.parse::<u64>().map_err(|_| format!("invalid --minutes {:?} (must be an integer >= 0)", m))?;
+    }
+    for k in ["seconds", "core-seconds", "reserve-cores"] {
+        if let Some(v) = a.get(k) {
+            v.parse::<usize>().map_err(|_| format!("invalid --{} {:?} (must be a non-negative integer)", k, v))?;
+        }
+    }
+    if let Some(w) = a.get("ways") {
+        let n = w.parse::<usize>().map_err(|_| format!("invalid --ways {:?} (must be 1 or 2)", w))?;
+        if n != 1 && n != 2 {
+            return Err(format!("invalid --ways {} (must be 1 or 2)", n));
+        }
+    }
+    Ok(())
+}
+
 fn miner_cfg(a: &Args) -> miner::Config {
     let order = miner::cpu_order();
     let logical = order.len().max(1);
     let phys = miner::physical_cores();
     let reserve = a.num("reserve-cores").unwrap_or(1);
     let auto = || -> usize {
-        let cap = logical.saturating_sub(reserve).max(1);
-        match tune_file_threads() { Some(t) => t.min(cap), None => phys.saturating_sub(reserve).max(1) }
+        auto_thread_count(phys, logical, reserve, mem::l3_cache_bytes(), tune_file_threads())
     };
     let threads = match a.get("threads").map(|s| s.as_str()) {
         None | Some("auto") => auto(),
@@ -180,7 +305,7 @@ fn miner_cfg(a: &Args) -> miner::Config {
         mxcsr_skip: !a.has("no-mxcsr-skip") && d.mxcsr_skip,
         prefetch: a.num("prefetch").map_or(d.prefetch, |p| p as u8),
     };
-    miner::Config { ways: a.num("ways").or_else(tune_file_ways).unwrap_or(1).clamp(1, 2), opts, below_normal: below, large_scratch: a.has("large-scratch"), threads, light: a.has("light"), large_pages: !a.has("no-large-pages"), wx: !a.has("rwx"), cpus }
+    miner::Config { ways: a.num("ways").or_else(tune_file_ways).unwrap_or(1).clamp(1, 2), opts, below_normal: below, large_scratch: a.has("large-scratch"), threads, light: a.has("light"), large_pages: !a.has("no-large-pages"), wx: !a.has("rwx"), cpus, vm_fault: miner::VmInitFault::None }
 }
 
 /// Hash with `cfg` on a prebuilt dataset for `secs` seconds after a short warm-up; returns H/s.
@@ -189,7 +314,7 @@ fn measure(cfg: &miner::Config, cache: &Arc<Cache>, ds: &Arc<Dataset>, key: &[u8
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut m = miner::Miner::new(cfg.clone(), tx, Box::new(|_| {}));
     m.attach_prebuilt(cache.clone(), ds.clone(), key);
-    m.set_job(miner::Job { id: "bench".into(), blob: vec![0u8; 76], target: 0 });
+    m.set_job(miner::Job { session_gen: 0, id: "bench".into(), blob: vec![0u8; 76], target: 0 });
     std::thread::sleep(Duration::from_secs_f64(warm));
     let h = m.total_hashes();
     let t = Instant::now();
@@ -201,39 +326,54 @@ fn measure(cfg: &miner::Config, cache: &Arc<Cache>, ds: &Arc<Dataset>, key: &[u8
 
 /// Micro-benchmarks that pick JIT variants and thread counts. `tune jit` or `tune threads`.
 fn cmd_tune(a: &Args, what: &str) -> i32 {
+    if !aes::has_aesni() { eprintln!("AES-NI/SSE4.1 required"); return 2; }
+    if let Err(e) = validate_cli_args(a) { eprintln!("{}", e); return 2; }
     let mut cfg = miner_cfg(a);
+    let mt_cfg = cfg.clone();
     let key = b"tune key";
     let cache = Arc::new(Cache::new(key, false).unwrap());
-    let ds = Arc::new(Dataset::new(cfg.large_pages).unwrap());
+    let mut ds_raw = Dataset::new(cfg.large_pages).unwrap();
     let t0 = std::time::Instant::now();
-    let all: Vec<usize> = (0..miner::cpu_order().len().max(1)).collect();
-    ds.build(&cache, all.len(), &miner::cpu_order());
-    println!("dataset built in {:.1} s ({} pages)", t0.elapsed().as_secs_f64(), if ds.mem.large { "large" } else { "4 KiB" });
     let order = miner::cpu_order();
+    ds_raw.build(&cache, order.len().max(1), &order);
+    let ds = Arc::new(ds_raw);
+    println!("dataset built in {:.1} s ({} pages)", t0.elapsed().as_secs_f64(), if ds.mem.large { "large" } else { "4 KiB" });
     if what == "jit" {
         cfg.threads = 1;
         cfg.cpus = vec![order[0]];
         let secs = a.num("seconds").unwrap_or(2) as f64;
         let base = cfg.clone();
         let mut rows: Vec<(String, f64)> = vec![];
-        let d = jit::Opts::default();
         let variants: Vec<(String, miner::Config)> = {
-            let mut v = vec![("default (swap=3 movs, mxcsr skip, prefetch T0, W^X)".to_string(), base.clone())];
-            let mut c = base.clone(); c.opts.swap_movs = false; v.push(("ISWAP_R as xchg".into(), c));
-            let mut c = base.clone(); c.opts.mxcsr_skip = false; v.push(("CFROUND always ldmxcsr".into(), c));
-            for (p, n) in [(0u8, "no dataset prefetch"), (2, "prefetchnta"), (3, "prefetcht1")] { let mut c = base.clone(); c.opts.prefetch = p; v.push((n.into(), c)); }
-            let mut c = base.clone(); c.wx = false; v.push(("RWX buffer (no W^X flips)".into(), c));
-            let mut c = base.clone(); c.large_scratch = true; v.push(("large-page scratchpad (falls back to 4 KiB without the privilege)".into(), c));
-            let mut c = base.clone(); c.ways = 2; v.push(("2 hashes interleaved per thread".into(), c));
+            let mut v = vec![("default 1T (swap=3 movs, mxcsr skip, prefetch T0, W^X)".to_string(), base.clone())];
+            let mut c = base.clone(); c.opts.swap_movs = false; v.push(("ISWAP_R as xchg (1T)".into(), c));
+            let mut c = base.clone(); c.opts.mxcsr_skip = false; v.push(("CFROUND always ldmxcsr (1T)".into(), c));
+            for (p, n) in [(0u8, "no dataset prefetch (1T)"), (2, "prefetchnta (1T)"), (3, "prefetcht1 (1T)")] { let mut c = base.clone(); c.opts.prefetch = p; v.push((n.into(), c)); }
+            let mut c = base.clone(); c.wx = false; v.push(("RWX buffer (no W^X flips, 1T)".into(), c));
+            let mut c = base.clone(); c.large_scratch = true; v.push(("large-page scratchpad (1T, falls back to 4 KiB)".into(), c));
+            let mut c = base.clone(); c.ways = 2; v.push(("2 hashes interleaved per thread (1T)".into(), c));
             v
         };
-        let _ = d;
         // two passes, interleaved, to average out drift
         for pass in 0..2 {
             for (i, (n, c)) in variants.iter().enumerate() {
                 let hr = measure(c, &cache, &ds, key, 0.5, secs);
                 if pass == 0 { rows.push((n.clone(), hr)); } else { rows[i].1 = (rows[i].1 + hr) / 2.0; }
             }
+        }
+        // Multi-thread W^X vs RWX contention A/B (VirtualProtect/mprotect lock & cross-core TLB shootdowns only show across threads!)
+        let mt_threads = if a.get("threads").is_some() { mt_cfg.threads } else { mt_cfg.threads.max(2.min(order.len().max(1))) };
+        let mut mt_wx = mt_cfg.clone();
+        mt_wx.threads = mt_threads;
+        mt_wx.cpus = if a.has("no-pin") { vec![] } else { order.iter().cloned().cycle().take(mt_threads).collect() };
+        mt_wx.wx = true;
+        let mut mt_rwx = mt_wx.clone();
+        mt_rwx.wx = false;
+        let (mut wx_hr, mut rwx_hr) = (0.0f64, 0.0f64);
+        for pass in 0..2 {
+            let h1 = measure(&mt_wx, &cache, &ds, key, 0.5, secs);
+            let h2 = measure(&mt_rwx, &cache, &ds, key, 0.5, secs);
+            if pass == 0 { wx_hr = h1; rwx_hr = h2; } else { wx_hr = (wx_hr + h1) / 2.0; rwx_hr = (rwx_hr + h2) / 2.0; }
         }
         // per-iteration cost vs fixed per-hash cost (single thread on the first P-core)
         {
@@ -263,14 +403,20 @@ fn cmd_tune(a: &Args, what: &str) -> i32 {
             println!("AES scratchpad fill {:.3} ms ({:.1} GB/s), AES hash {:.3} ms ({:.1} GB/s)", fill * 1e3, 2.097152e-3 / fill, hsh * 1e3, 2.097152e-3 / hsh);
         }
         let b = rows[0].1;
-        for (n, h) in &rows { println!("{:<58} {:>8.2} H/s  ({:+.1}% vs default)", n, h, (h / b - 1.0) * 100.0); }
+        for (n, h) in &rows { println!("{:<58} {:>8.2} H/s  ({:+.1}% vs 1T default)", n, h, (h / b - 1.0) * 100.0); }
+        println!("--- multi-thread W^X contention ({} threads) ---", mt_threads);
+        println!("{:<58} {:>8.2} H/s  (baseline)", format!("W^X page-flip protection ({}T)", mt_threads), wx_hr);
+        println!("{:<58} {:>8.2} H/s  ({:+.1}% vs {}T W^X)", format!("RWX buffer --rwx (no W^X syscalls/shootdowns, {}T)", mt_threads), rwx_hr, if wx_hr > 0.0 { (rwx_hr / wx_hr - 1.0) * 100.0 } else { 0.0 }, mt_threads);
     } else {
         let phys = miner::physical_cores();
         let reserve = a.num("reserve-cores").unwrap_or(1);
-        let logical = order.len();
+        let logical = order.len().max(1);
+        let l3 = mem::l3_cache_bytes();
+        if let Some(bytes) = l3 {
+            println!("detected L3 cache: {:.1} MiB (~{} threads at 2 MiB/thread)", bytes as f64 / (1024.0 * 1024.0), (bytes / SCRATCH_BYTES).max(1));
+        }
         let secs = a.num("seconds").unwrap_or(4) as f64;
-        let mut cands = vec![phys.saturating_sub(reserve).max(1), phys, logical.saturating_sub(reserve).max(1)];
-        cands.sort(); cands.dedup();
+        let cands = tune_thread_candidates(phys, logical, reserve, l3);
         let mut best = (0usize, 1usize, 0.0f64);
         for c in cands {
             for ways in [1usize, 2] {
@@ -294,9 +440,11 @@ fn fmt_hr(x: f64) -> String { if x >= 100.0 { format!("{:.0}", x) } else { forma
 fn cmd_bench(a: &Args) -> i32 {
     use std::time::{Duration, Instant};
     if !aes::has_aesni() { eprintln!("AES-NI/SSE4.1 required"); return 2; }
+    if let Err(e) = validate_cli_args(a) { eprintln!("{}", e); return 2; }
     let cfg = miner_cfg(a);
     let topo = mem::cpu_topology();
-    println!("hartii-rx {} bench: {} logical CPUs, {} physical cores, threads {}, pin order {:?}", VERSION, topo.len().max(1), miner::physical_cores(), cfg.threads, cfg.cpus);
+    let l3_mib = mem::l3_cache_bytes().map(|b| format!("{:.1} MiB L3, ", b as f64 / (1024.0 * 1024.0))).unwrap_or_default();
+    println!("hartii-rx {} bench: {} logical CPUs, {} physical cores, {}threads {}, pin order {:?}", VERSION, topo.len().max(1), miner::physical_cores(), l3_mib, cfg.threads, cfg.cpus);
     let key = b"bench key";
     let t0 = Instant::now();
     let cache = Arc::new(Cache::new(key, false).unwrap());
@@ -305,7 +453,7 @@ fn cmd_bench(a: &Args) -> i32 {
     let t1 = Instant::now();
     for i in 0..20000u64 { cache.item(i * 7, &mut it); }
     let us = t1.elapsed().as_secs_f64() / 20000.0 * 1e6;
-    println!("dataset item: {:.2} us/item/thread (JIT) -> full dataset ~ {:.1} s on {} threads", us, us * 34078718.0 / 1e6 / cfg.threads as f64, cfg.threads);
+    println!("dataset item: {:.2} us/item/thread (JIT) -> full dataset ~ {:.1} s on {} threads", us, us * DATASET_ITEMS as f64 / 1e6 / cfg.threads as f64, cfg.threads);
     let secs = a.num("seconds").unwrap_or(10) as u64;
     {
         let mut vm = Vm::new(Engine::Interp, None, Some(cache.clone()), true).unwrap();
@@ -326,7 +474,7 @@ fn cmd_bench(a: &Args) -> i32 {
     m.set_seed(key).unwrap();
     println!("cache + dataset + workers ready in {:.1} s", tb.elapsed().as_secs_f64());
     let blob = vec![0u8; 76];
-    m.set_job(miner::Job { id: "bench".into(), blob, target: 0 });
+    m.set_job(miner::Job { session_gen: 0, id: "bench".into(), blob, target: 0 });
     std::thread::sleep(Duration::from_secs(2));
     let h0 = m.total_hashes();
     let ts = Instant::now();
@@ -358,7 +506,7 @@ fn cmd_bench(a: &Args) -> i32 {
             c1.cpus = vec![cpu];
             let mut m1 = miner::Miner::new(c1, tx2, Box::new(|_| {}));
             m1.attach_prebuilt(cache.clone(), ds.clone(), key);
-            m1.set_job(miner::Job { id: "bench".into(), blob: vec![0u8; 76], target: 0 });
+            m1.set_job(miner::Job { session_gen: 0, id: "bench".into(), blob: vec![0u8; 76], target: 0 });
             std::thread::sleep(Duration::from_secs(2));
             let h = m1.total_hashes();
             let t = Instant::now();
@@ -370,10 +518,26 @@ fn cmd_bench(a: &Args) -> i32 {
     0
 }
 
+/// Sleep for `secs` in 250 ms slices, returning `true` early if the `--minutes` limit expires.
+fn sleep_with_limit(secs: u64, started: std::time::Instant, minutes: u64) -> bool {
+    use std::time::{Duration, Instant};
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if minutes > 0 && started.elapsed() > Duration::from_secs(minutes * 60) {
+            return true;
+        }
+        let rem = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+        std::thread::sleep(rem);
+    }
+    minutes > 0 && started.elapsed() > Duration::from_secs(minutes * 60)
+}
+
 fn cmd_mine(a: &Args) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::{Duration, Instant};
     if !aes::has_aesni() { eprintln!("AES-NI/SSE4.1 required"); return 2; }
+    if let Err(e) = validate_cli_args(a) { eprintln!("{}", e); return 2; }
     let wallet = match a.get("wallet") { Some(w) => w.clone(), None => { eprintln!("mine needs --wallet <your Monero address>. Nothing was started."); return 2; } };
     let wb = wallet.as_bytes();
     let b58 = wb.iter().all(|c| c.is_ascii_alphanumeric() && !b"0OIl".contains(c));
@@ -388,143 +552,213 @@ fn cmd_mine(a: &Args) -> i32 {
     }
     let (host, port) = match pool.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(0)), None => (pool.clone(), 0) };
     if port == 0 { eprintln!("--pool must be host:port"); return 2; }
+    let clean_host = json::sanitize_terminal(&host, 128);
     let login = match a.get("diff") { Some(d) => format!("{}+{}", wallet, d), None => wallet.clone() };
     let pass = a.get("worker").cloned().unwrap_or_else(|| "hartii".into());
-    let minutes = a.num("minutes").unwrap_or(0) as u64;
-    let http_port = a.num("http-port").map(|p| p as u16);
+    let minutes = a.get("minutes").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let http_port = a.get("http-port").and_then(|s| s.parse::<u16>().ok());
     let cfg = miner_cfg(a);
     let started = Instant::now();
     let log = move |s: &str| println!("[{:>6.0}s] {}", started.elapsed().as_secs_f64(), s);
     let mode_str = if cfg.light { "light" } else { "full" };
-    log(&format!("hartii-rx {}: {} mode, {} threads, pool {}:{}", VERSION, mode_str, cfg.threads, host, port));
+    log(&format!("hartii-rx {}: {} mode, {} threads, pool {}:{}", VERSION, mode_str, cfg.threads, clean_host, port));
 
-    let snap_state = Arc::new(std::sync::Mutex::new(status::Snapshot {
-        version: VERSION,
-        mode: mode_str,
-        pool: format!("{}:{}", host, port),
-        connected: false,
-        uptime_sec: 0,
-        threads: cfg.threads,
-        active_workers: cfg.threads,
-        hashrate: 0.0,
-        total_hashes: 0,
-        accepted: 0,
-        rejected: 0,
-        height: 0,
-        difficulty: 0.0,
-        large_pages: false,
-        reconnects: 0,
-    }));
+    let live_status = Arc::new(status::LiveStatus::new(
+        VERSION,
+        mode_str,
+        format!("{}:{}", clean_host, port),
+        cfg.threads,
+    ));
     if let Some(hp) = http_port {
-        match status::spawn(hp, snap_state.clone()) {
-            Ok(()) => log(&format!("http status API listening on http://127.0.0.1:{}/status", hp)),
+        match status::spawn_live(hp, live_status.clone()) {
+            Ok(bound) => log(&format!("http status API listening on http://127.0.0.1:{}/status", bound)),
             Err(e) => { eprintln!("{}", e); return 2; }
         }
     }
 
     let (sh_tx, sh_rx) = channel();
     let mut m = miner::Miner::new(cfg.clone(), sh_tx, Box::new(move |s| println!("[{:>6.0}s] {}", started.elapsed().as_secs_f64(), s)));
+    live_status.attach_miner(m.shared.clone());
+
     let (mut acc, mut rej, mut reconnects) = (0u32, 0u32, 0u32);
-    let mut backoff_sec = 2u64;
+    let mut session_gen = 0u64;
+    let mut backoff = stratum::Backoff::new(2, 60, Duration::from_secs(30));
+    let timeouts = stratum::Timeouts::default();
     let mut gov = miner::Governor::new(cfg.threads);
     let mut last_status = Instant::now();
-    let mut last_hashes = (0u64, Instant::now());
+    let mut hinted_4k = false;
 
     'outer: loop {
+        m.clear_job();
+        while sh_rx.try_recv().is_ok() {}
+        live_status.connected.store(false, Relaxed);
+        live_status.reset_rate_window(m.total_hashes());
+
         if minutes > 0 && started.elapsed() > Duration::from_secs(minutes * 60) {
             log("time limit reached, stopping");
             m.stop();
             return 0;
         }
         let (ev_tx, ev_rx) = channel();
-        let mut st = match stratum::Stratum::connect(&host, port, &login, &pass, ev_tx) {
+        let mut st = match stratum::Stratum::connect_with_timeouts(&host, port, &login, &pass, ev_tx, timeouts) {
             Ok(s) => {
-                backoff_sec = 2;
+                backoff.on_connected();
                 s
             }
             Err(e) => {
-                if let Ok(mut g) = snap_state.lock() { g.connected = false; g.uptime_sec = started.elapsed().as_secs(); }
-                log(&format!("pool error: {} (reconnecting in {} s)", e, backoff_sec));
-                std::thread::sleep(Duration::from_secs(backoff_sec));
-                backoff_sec = (backoff_sec * 2).min(60);
+                let wait = backoff.next_delay();
+                log(&format!("pool error: {} (reconnecting in {} s)", json::sanitize_terminal(&e, 160), wait));
                 reconnects += 1;
+                live_status.reconnects.store(reconnects, Relaxed);
+                if sleep_with_limit(wait, started, minutes) {
+                    log("time limit reached, stopping");
+                    m.stop();
+                    return 0;
+                }
                 continue;
             }
         };
-        if let Ok(mut g) = snap_state.lock() { g.connected = true; g.reconnects = reconnects; }
+        session_gen = session_gen.wrapping_add(1);
+        let session_started = Instant::now();
+        let mut rpc = stratum::RpcTracker::new(session_started);
+        let mut rpc_confirmed = false;
+        live_status.connected.store(true, Relaxed);
+        live_status.reconnects.store(reconnects, Relaxed);
+        live_status.reset_rate_window(m.total_hashes());
+        let mut last_hashes = (m.total_hashes(), Instant::now());
         log("logged in");
+
         let mut cur_job = String::new();
         let mut diff = 0.0f64;
         let mut height = 0u64;
-        let mut pending = std::collections::HashSet::new();
         let mut last_keep = Instant::now();
+        let mut disconnect_reason: Option<String> = None;
 
         loop {
             match ev_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(stratum::Event::Job(j)) => {
+                    rpc.record_rx(Instant::now());
                     if j.seed.is_empty() { log("pool error: pool sent no seed_hash"); continue; }
-                    if let Err(e) = m.set_seed(&j.seed) { eprintln!("{}", e); m.stop(); return 1; }
+                    if let Err(e) = m.set_seed(&j.seed) {
+                        eprintln!("{}", json::sanitize_terminal(&e, 200));
+                        m.stop();
+                        st.close();
+                        return 1;
+                    }
+                    let got_large = m.large_pages();
+                    live_status.large_pages.store(got_large, Relaxed);
+                    live_status.threads.store(m.active().max(1), Relaxed);
+                    if !cfg.light && cfg.large_pages && !got_large && !hinted_4k {
+                        hinted_4k = true;
+                        log("hint: enable OS 2 MiB huge pages (Windows 'Lock pages in memory' / Linux vm.nr_hugepages=1168) for higher RandomX H/s");
+                    }
                     cur_job = j.job_id.clone();
                     diff = j.difficulty;
                     if j.height > 0 { height = j.height; }
-                    m.set_job(miner::Job { id: j.job_id, blob: j.blob, target: j.target });
-                    if let Ok(mut g) = snap_state.lock() {
-                        g.height = height;
-                        g.difficulty = diff;
-                    }
+                    live_status.height.store(height, Relaxed);
+                    live_status.set_difficulty(diff);
+                    m.set_job(miner::Job { session_gen, id: j.job_id, blob: j.blob, target: j.target });
+                }
+                Ok(stratum::Event::BadJob(why)) => {
+                    rpc.record_rx(Instant::now());
+                    log(&format!("pool sent unusable job: {}", json::sanitize_terminal(&why, 160)));
                 }
                 Ok(stratum::Event::Reply(id, ok, err)) => {
-                    if pending.remove(&id) {
-                        if ok { acc += 1; log(&format!("share ACCEPTED ({} accepted / {} rejected)", acc, rej)); }
-                        else { rej += 1; log(&format!("share REJECTED {}", err)); }
+                    match rpc.handle_reply(id, Instant::now()) {
+                        Some(true) => {
+                            if ok {
+                                acc += 1;
+                                rpc_confirmed = true;
+                                live_status.accepted.store(acc, Relaxed);
+                                log(&format!("share ACCEPTED ({} accepted / {} rejected)", acc, rej));
+                            } else {
+                                rej += 1;
+                                live_status.rejected.store(rej, Relaxed);
+                                log(&format!("share REJECTED {}", json::sanitize_terminal(&err, 160)));
+                            }
+                        }
+                        Some(false) => {
+                            if ok {
+                                rpc_confirmed = true;
+                            }
+                        }
+                        None => {}
                     }
                 }
                 Ok(stratum::Event::Closed(why)) => {
-                    if let Ok(mut g) = snap_state.lock() { g.connected = false; }
-                    log(&format!("pool connection lost ({}), reconnecting in {} s", why, backoff_sec));
-                    st.close();
-                    std::thread::sleep(Duration::from_secs(backoff_sec));
-                    backoff_sec = (backoff_sec * 2).min(60);
-                    reconnects += 1;
-                    continue 'outer;
+                    disconnect_reason = Some(json::sanitize_terminal(&why, 160));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Ok(mut g) = snap_state.lock() { g.connected = false; }
-                    log(&format!("pool connection lost (reader exited), reconnecting in {} s", backoff_sec));
-                    st.close();
-                    std::thread::sleep(Duration::from_secs(backoff_sec));
-                    backoff_sec = (backoff_sec * 2).min(60);
-                    reconnects += 1;
-                    continue 'outer;
+                    disconnect_reason = Some("reader exited".into());
                 }
             }
-            while let Ok(s) = sh_rx.try_recv() {
-                if s.job_id != cur_job { continue; }
-                log(&format!("share found (nonce {}), submitting", vectors::hex(&s.nonce.to_le_bytes())));
-                match st.submit(&s.job_id, s.nonce, &s.result) { Ok(id) => { pending.insert(id); } Err(e) => { log(&format!("submit failed: {}", e)); } }
+
+            backoff.check_stable(session_started.elapsed(), !cur_job.is_empty(), rpc_confirmed);
+
+            if disconnect_reason.is_none() {
+                while let Ok(s) = sh_rx.try_recv() {
+                    if !miner::share_is_fresh(&s, session_gen, &cur_job) { continue; }
+                    log(&format!("share found (nonce {}), submitting", vectors::hex(&s.nonce.to_le_bytes())));
+                    match st.submit(&s.job_id, s.nonce, &s.result) {
+                        Ok(id) => rpc.record_submit(id, Instant::now()),
+                        Err(e) => {
+                            disconnect_reason = Some(format!("submit write failed: {}", json::sanitize_terminal(&e, 120)));
+                            break;
+                        }
+                    }
+                }
             }
-            if last_keep.elapsed() > Duration::from_secs(30) { st.keepalive(); last_keep = Instant::now(); }
+
+            if disconnect_reason.is_none() && last_keep.elapsed() > Duration::from_secs(30) {
+                match st.keepalive() {
+                    Ok(id) => {
+                        rpc.record_ping(id, Instant::now());
+                        last_keep = Instant::now();
+                    }
+                    Err(e) => {
+                        disconnect_reason = Some(format!("keepalive write failed: {}", json::sanitize_terminal(&e, 120)));
+                    }
+                }
+            }
+
+            if disconnect_reason.is_none() {
+                if let Err(why) = rpc.check_timeouts(Instant::now(), &timeouts) {
+                    disconnect_reason = Some(why.to_string());
+                }
+            }
+
+            if let Some(why) = disconnect_reason {
+                m.clear_job();
+                while sh_rx.try_recv().is_ok() {}
+                live_status.connected.store(false, Relaxed);
+                live_status.reset_rate_window(m.total_hashes());
+                st.close();
+                let wait = backoff.next_delay();
+                log(&format!("pool connection lost ({}), workers paused, reconnecting in {} s", why, wait));
+                reconnects += 1;
+                live_status.reconnects.store(reconnects, Relaxed);
+                if sleep_with_limit(wait, started, minutes) {
+                    log("time limit reached, stopping");
+                    m.stop();
+                    return 0;
+                }
+                continue 'outer;
+            }
+
             if last_status.elapsed() > Duration::from_secs(15) {
                 let h = m.total_hashes();
                 let now = Instant::now();
-                let hr = (h - last_hashes.0) as f64 / (now - last_hashes.1).as_secs_f64();
+                let hr = (h - last_hashes.0) as f64 / (now - last_hashes.1).as_secs_f64().max(1e-6);
                 last_hashes = (h, now);
                 last_status = now;
-                if !a.has("no-governor") {
+                live_status.set_hashrate(hr);
+                if !a.has("no-governor") && !cur_job.is_empty() {
                     let want = gov.update(hr);
-                    if want != m.active() { log(&format!("governor: {} active workers (hashrate window {} H/s)", want, fmt_hr(hr))); m.set_active(want); }
-                }
-                if let Ok(mut g) = snap_state.lock() {
-                    g.uptime_sec = started.elapsed().as_secs();
-                    g.active_workers = m.active();
-                    g.hashrate = hr;
-                    g.total_hashes = h;
-                    g.accepted = acc;
-                    g.rejected = rej;
-                    g.height = height;
-                    g.difficulty = diff;
-                    g.reconnects = reconnects;
+                    if want != m.active() {
+                        log(&format!("governor: {} active workers (hashrate window {} H/s)", want, fmt_hr(hr)));
+                        m.set_active(want);
+                    }
                 }
                 let h_str = if height > 0 { height.to_string() } else { "?".into() };
                 let eta = if hr > 0.0 && diff > 0.0 { format!(" | ~{} s/share expected at diff {}", fmt_hr(diff / hr), fmt_hr(diff)) } else { String::new() };
@@ -540,6 +774,10 @@ fn cmd_mine(a: &Args) -> i32 {
     }
 }
 
+fn print_usage() {
+    println!("hartii-rx {} (pure-Rust Monero RandomX rx/0 miner, x86-64 JIT)\n  hartii-rx test [--interp-only]\n  hartii-rx diff [--cases N] [--iters N]\n  hartii-rx bench [--full] [--threads N] [--seconds S] [--per-core] [--light]\n  hartii-rx tune [jit|threads]\n  hartii-rx mine --pool host:port --wallet <addr> [--threads auto|N] [--minutes M] [--diff D] [--light] [--worker NAME] [--http-port PORT]\n  flags: --cpus 0,2,4 --no-pin --no-large-pages --no-governor --priority below --ways 1|2 --rwx --version", VERSION);
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|x| x == "--version" || x == "-V") {
@@ -547,16 +785,84 @@ fn main() {
         std::process::exit(0);
     }
     let a = Args::parse(&argv);
+    if a.has("help") || a.cmd.is_empty() || a.cmd == "help" {
+        print_usage();
+        std::process::exit(0);
+    }
     let code = match a.cmd.as_str() {
         "test" => cmd_test(&argv[1..]),
         "diff" => diff::cmd_diff(&argv[1..]),
         "bench" => cmd_bench(&a),
         "mine" => cmd_mine(&a),
-        "tune" => cmd_tune(&a, argv.get(1).map(|s| s.as_str()).unwrap_or("jit")),
-        _ => {
-            println!("hartii-rx {} (pure-Rust Monero RandomX rx/0 miner, x86-64 JIT)\n  hartii-rx test [--interp-only]\n  hartii-rx diff [--cases N] [--iters N]\n  hartii-rx bench [--full] [--threads N] [--seconds S] [--per-core] [--light]\n  hartii-rx tune [jit|threads]\n  hartii-rx mine --pool host:port --wallet <addr> [--threads auto|N] [--minutes M] [--diff D] [--light] [--worker NAME] [--http-port PORT]\n  flags: --cpus 0,2,4 --no-pin --no-large-pages --no-governor --priority below --ways 1|2 --rwx --version", VERSION);
-            0
+        "tune" => cmd_tune(&a, argv.get(1).map(|s| s.as_str()).filter(|s| !s.starts_with("--")).unwrap_or("jit")),
+        other => {
+            eprintln!("unknown subcommand: {:?}", other);
+            print_usage();
+            2
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_threads_and_tune_candidates_respect_2mib_l3_rule() {
+        // Intel i7-1255U: 10 phys, 12 logical, 12 MiB L3 -> 12 MiB / 2 MiB = 6 threads (not 9!)
+        let l3_12m = Some(12 * 1024 * 1024);
+        assert_eq!(auto_thread_count(10, 12, 1, l3_12m, None), 6, "auto threads must cap at L3 / 2 MiB");
+        // Explicit tune file overrides default L3 heuristic up to logical - reserve
+        assert_eq!(auto_thread_count(10, 12, 1, l3_12m, Some(8)), 8);
+
+        let cands = tune_thread_candidates(10, 12, 1, l3_12m);
+        assert!(cands.contains(&6), "tune threads must include L3/2MiB candidate (6), got {:?}", cands);
+        assert!(cands.contains(&3), "tune threads must include L3/4MiB 2-way candidate (3), got {:?}", cands);
+
+        // AMD Ryzen 7 7700X: 8 phys, 16 logical, 32 MiB L3 -> min(8-1, 16) = 7 auto
+        let l3_32m = Some(32 * 1024 * 1024);
+        assert_eq!(auto_thread_count(8, 16, 1, l3_32m, None), 7);
+    }
+
+    #[test]
+    fn cli_strict_validation_rejects_invalid_ports_threads_minutes() {
+        let parse_vec = |xs: &[&str]| -> Args {
+            let v: Vec<String> = xs.iter().map(|s| s.to_string()).collect();
+            Args::parse(&v)
+        };
+        assert!(validate_cli_args(&parse_vec(&["mine", "--http-port", "70000"])).is_err(), "port > 65535 must fail");
+        assert!(validate_cli_args(&parse_vec(&["mine", "--http-port", "0"])).is_err(), "port 0 must fail");
+        assert!(validate_cli_args(&parse_vec(&["mine", "--threads", "8x"])).is_err(), "non-numeric threads must fail");
+        assert!(validate_cli_args(&parse_vec(&["mine", "--minutes", "abc"])).is_err(), "non-numeric minutes must fail");
+        assert!(validate_cli_args(&parse_vec(&["mine", "--threads", "auto", "--http-port", "18088", "--minutes", "15"])).is_ok());
+    }
+
+    #[test]
+    fn version_and_docs_fence() {
+        let cargo_toml = include_str!("../Cargo.toml");
+        let readme = include_str!("../README.md");
+        let changelog = include_str!("../CHANGELOG.md");
+
+        assert_eq!(VERSION, "1.3.0");
+        assert!(cargo_toml.contains("version = \"1.3.0\""));
+        assert!(cargo_toml.contains("rust-version = \"1.89\""));
+        // Enforce zero external dependencies policy
+        let deps_sec = cargo_toml.split("[dependencies]").nth(1).unwrap_or("");
+        let deps_body = deps_sec.split("\n[").next().unwrap_or("");
+        assert!(
+            deps_body.lines().all(|l| l.trim().is_empty() || l.trim().starts_with('#')),
+            "zero-dependency policy violated in Cargo.toml: {:?}",
+            deps_body
+        );
+
+        let first_readme = readme.lines().next().unwrap_or("");
+        assert!(first_readme.contains(&format!("v{}", VERSION)), "README title version drift: {}", first_readme);
+        assert!(readme.contains("1.89+"), "README must state Rust 1.89+ MSRV");
+        assert!(readme.contains("+stable-x86_64-pc-windows-gnu"), "README must document Windows GNU build");
+        assert!(!readme.contains("$/day") && !readme.contains("~$0."), "README must not contain dollar profit framing");
+
+        let top_release = changelog.lines().find(|l| l.starts_with("## ")).unwrap_or("");
+        assert!(top_release.starts_with(&format!("## {}", VERSION)), "CHANGELOG top release drift: {}", top_release);
+    }
 }

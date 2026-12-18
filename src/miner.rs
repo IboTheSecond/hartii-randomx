@@ -12,15 +12,28 @@ use std::time::Instant;
 pub const NONCE_OFFSET: usize = 39;
 
 pub struct Job {
+    pub session_gen: u64,
     pub id: String,
     pub blob: Vec<u8>,
     pub target: u64,
 }
 
 pub struct Share {
+    pub session_gen: u64,
     pub job_id: String,
     pub nonce: u32,
     pub result: [u8; 32],
+}
+
+pub fn share_is_fresh(s: &Share, cur_session: u64, cur_job: &str) -> bool {
+    !cur_job.is_empty() && s.session_gen == cur_session && s.job_id == cur_job
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VmInitFault {
+    None,
+    FailWays2,
+    FailAll,
 }
 
 /// One cache line per counter: no false sharing between workers.
@@ -40,6 +53,7 @@ pub struct Config {
     pub wx: bool,
     /// logical CPU indices, worker k is pinned to cpus[k] (empty = no pinning)
     pub cpus: Vec<usize>,
+    pub vm_fault: VmInitFault,
 }
 
 pub struct Shared {
@@ -120,24 +134,43 @@ impl Miner {
         self.shared.stop.store(false, Ordering::SeqCst);
     }
 
-    /// Build the cache (and dataset) for a seed, then (re)start the workers. Blocks while building.
+    /// Build the cache (and dataset, reusing existing 2 GiB memory across seed changes) then (re)start workers.
     pub fn set_seed(&mut self, seed: &[u8]) -> Result<(), String> {
         if seed == self.seed.as_slice() && !self.workers.is_empty() {
             return Ok(());
         }
         self.stop_workers();
         *self.shared.job.lock().unwrap() = None;
-        self.dataset = None;
         self.cache = None;
+        if self.cfg.light {
+            self.dataset = None;
+        }
         let t0 = Instant::now();
         let cache = Arc::new(Cache::new(seed, false)?);
         (self.log)(&format!("cache ready in {:.2} s", t0.elapsed().as_secs_f64()));
         if !self.cfg.light {
             let t1 = Instant::now();
-            let ds = Dataset::new(self.cfg.large_pages)?;
+            let (mut ds, reused) = match self.take_reusable_dataset() {
+                Some(existing) => (existing, true),
+                None => (Dataset::new(self.cfg.large_pages)?, false),
+            };
+            let all_cpus = cpu_order();
+            let (build_threads, build_cpus): (usize, &[usize]) = if self.cfg.below_normal {
+                (self.cfg.threads, &self.cfg.cpus)
+            } else {
+                let n = all_cpus.len().max(self.cfg.threads).max(1);
+                (n, &all_cpus)
+            };
+            ds.build(&cache, build_threads, build_cpus);
             let large = ds.mem.large;
-            ds.build(&cache, self.cfg.threads, &self.cfg.cpus);
-            (self.log)(&format!("dataset ready in {:.1} s ({} threads, {} pages)", t1.elapsed().as_secs_f64(), self.cfg.threads, if large { "large" } else { "4 KiB" }));
+            let verb = if reused { "rebuilt (reused memory)" } else { "ready" };
+            (self.log)(&format!(
+                "dataset {} in {:.1} s ({} threads, {} pages)",
+                verb,
+                t1.elapsed().as_secs_f64(),
+                build_threads,
+                if large { "large" } else { "4 KiB" }
+            ));
             self.dataset = Some(Arc::new(ds));
         }
         self.cache = Some(cache);
@@ -146,8 +179,13 @@ impl Miner {
     }
 
     fn spawn_workers(&mut self) -> Result<(), String> {
-        let n = self.cfg.threads;
-        let ready = Arc::new(AtomicU64::new(0));
+        let n = self.cfg.threads.max(1);
+        let ready = Arc::new(AtomicUsize::new(0));
+        let started_ok = Arc::new(AtomicUsize::new(0));
+        let fallbacks = Arc::new(AtomicUsize::new(0));
+        let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let fault = self.cfg.vm_fault;
+
         for t in 0..n {
             let shared = self.shared.clone();
             let tx = self.tx.clone();
@@ -161,6 +199,10 @@ impl Miner {
             let ways = self.cfg.ways;
             let base = self.nonce_base;
             let ready = ready.clone();
+            let started_ok = started_ok.clone();
+            let fallbacks = fallbacks.clone();
+            let first_err = first_err.clone();
+
             let h = std::thread::Builder::new().name(format!("rx-{}", t)).spawn(move || {
                 if let Some(c) = cpu {
                     mem::pin_current_thread(c);
@@ -169,28 +211,77 @@ impl Miner {
                     mem::set_thread_below_normal();
                 }
                 if ways == 2 && dataset.is_some() {
-                    match Vm2::new(dataset.as_ref().unwrap().ptr(), wx, opts, large_scratch) {
-                        Ok(mut vm2) => { ready.fetch_add(1, Ordering::SeqCst); worker_loop2(&mut vm2, &shared, &tx, t, n, base); }
-                        Err(e) => { eprintln!("worker {} cannot start: {}", t, e); ready.fetch_add(1, Ordering::SeqCst); }
+                    let vm2_res = if fault != VmInitFault::None {
+                        Err("injected 2-way VM init failure".to_string())
+                    } else {
+                        Vm2::new(dataset.as_ref().unwrap().ptr(), wx, opts, large_scratch)
+                    };
+                    match vm2_res {
+                        Ok(mut vm2) => {
+                            let rank = started_ok.fetch_add(1, Ordering::SeqCst);
+                            ready.fetch_add(1, Ordering::SeqCst);
+                            while ready.load(Ordering::Acquire) < n {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            let live_n = started_ok.load(Ordering::Acquire).max(1);
+                            worker_loop2(&mut vm2, &shared, &tx, rank, live_n, base);
+                            return;
+                        }
+                        Err(_) => {
+                            // Fall through cleanly from ways=2 to ways=1 single-scratchpad VM!
+                            fallbacks.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    return;
                 }
-                let vm_res = match &dataset {
-                    Some(ds) => Vm::with_opts(Engine::Jit, Some(ds.ptr()), None, wx, opts, large_scratch),
-                    None => Vm::with_opts(Engine::Interp, None, cache.clone(), wx, opts, large_scratch),
+                let vm_res = if fault == VmInitFault::FailAll {
+                    Err("injected total VM init failure".to_string())
+                } else {
+                    match &dataset {
+                        Some(ds) => Vm::with_opts(Engine::Jit, Some(ds.ptr()), None, wx, opts, large_scratch),
+                        None => Vm::with_opts(Engine::Interp, None, cache.clone(), wx, opts, large_scratch),
+                    }
                 };
                 let mut vm = match vm_res {
                     Ok(v) => v,
-                    Err(e) => { eprintln!("worker {} cannot start: {}", t, e); ready.fetch_add(1, Ordering::SeqCst); return; }
+                    Err(e) => {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        ready.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
                 };
+                let rank = started_ok.fetch_add(1, Ordering::SeqCst);
                 ready.fetch_add(1, Ordering::SeqCst);
-                worker_loop(&mut vm, &shared, &tx, t, n, base);
+                while ready.load(Ordering::Acquire) < n {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let live_n = started_ok.load(Ordering::Acquire).max(1);
+                worker_loop(&mut vm, &shared, &tx, rank, live_n, base);
                 let _keep = (&dataset, &cache);
             }).map_err(|e| e.to_string())?;
             self.workers.push(h);
         }
-        while ready.load(Ordering::SeqCst) < n as u64 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        while ready.load(Ordering::SeqCst) < n {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let live_n = started_ok.load(Ordering::SeqCst);
+        let fb = fallbacks.load(Ordering::Relaxed);
+        if live_n == 0 {
+            self.stop_workers();
+            self.seed.clear();
+            let why = first_err.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "VM init failed".into());
+            return Err(format!("no worker VM could start: {}", why));
+        }
+        if fb > 0 {
+            (self.log)(&format!("note: {} worker(s) fell back from 2-way to 1-way VM", fb));
+        }
+        self.shared.active.store(live_n, Ordering::SeqCst);
+        if live_n < n {
+            let why = first_err.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "VM init failed".into());
+            (self.log)(&format!("warning: only {}/{} workers started ({})", live_n, n, why));
         }
         Ok(())
     }
@@ -205,6 +296,14 @@ impl Miner {
 
     pub fn prebuilt(&self) -> Option<(Arc<Cache>, Arc<Dataset>)> {
         Some((self.cache.clone()?, self.dataset.clone()?))
+    }
+
+    pub fn large_pages(&self) -> bool {
+        self.dataset.as_ref().map_or(false, |d| d.mem.large)
+    }
+
+    pub fn take_reusable_dataset(&mut self) -> Option<Dataset> {
+        self.dataset.take().and_then(|arc| Arc::try_unwrap(arc).ok())
     }
 
     pub fn set_job(&self, job: Job) {
@@ -259,7 +358,7 @@ fn worker_loop2(vm: &mut Vm2, shared: &Shared, tx: &Sender<Share>, t: usize, n: 
         shared.counters[t].0.fetch_add(2, Ordering::Relaxed);
         for (h, nn) in hs.iter().zip([nonce, n2]) {
             if u64::from_le_bytes(h[24..32].try_into().unwrap()) < j.target {
-                let _ = tx.send(Share { job_id: j.id.clone(), nonce: nn, result: *h });
+                let _ = tx.send(Share { session_gen: j.session_gen, job_id: j.id.clone(), nonce: nn, result: *h });
             }
         }
         nonce = nonce.wrapping_add(2 * n as u32);
@@ -293,7 +392,7 @@ fn worker_loop(vm: &mut Vm, shared: &Shared, tx: &Sender<Share>, t: usize, n: us
         let h = vm.hash(&blob);
         shared.counters[t].0.fetch_add(1, Ordering::Relaxed);
         if u64::from_le_bytes(h[24..32].try_into().unwrap()) < j.target {
-            let _ = tx.send(Share { job_id: j.id.clone(), nonce, result: h });
+            let _ = tx.send(Share { session_gen: j.session_gen, job_id: j.id.clone(), nonce, result: h });
         }
         nonce = nonce.wrapping_add(n as u32);
     }
@@ -373,5 +472,90 @@ mod tests {
         for _ in 0..40 { last = g.update(500.0); if last == 2 { seen2 = true; } }
         assert!(seen2, "it must probe");
         assert_eq!(last, 1, "no gain: reverted");
+    }
+
+    fn test_cfg(light: bool, ways: usize, fault: VmInitFault) -> Config {
+        Config {
+            ways,
+            opts: Opts::default(),
+            below_normal: false,
+            large_scratch: false,
+            threads: 1,
+            light,
+            large_pages: false,
+            wx: true,
+            cpus: vec![],
+            vm_fault: fault,
+        }
+    }
+
+    #[test]
+    fn stale_old_session_shares_are_rejected_on_job_id_reuse() {
+        let old_share = Share { session_gen: 1, job_id: "1".into(), nonce: 42, result: [0u8; 32] };
+        let new_share = Share { session_gen: 2, job_id: "1".into(), nonce: 99, result: [0u8; 32] };
+        assert!(!share_is_fresh(&old_share, 2, "1"), "old-session share with reused job_id must be rejected");
+        assert!(share_is_fresh(&new_share, 2, "1"), "current-session share must be accepted");
+        assert!(!share_is_fresh(&new_share, 2, ""), "share when no job is active must be rejected");
+    }
+
+    #[test]
+    fn dataset_region_is_reused_in_place_across_seed_changes() {
+        // Test dataset pointer preservation across seed switches without building 34M items twice:
+        // attach a prebuilt small-footprint or unbuilt Dataset, then invoke Miner's dataset-reuse helper!
+        let ds1 = Dataset::new(false).expect("alloc dataset");
+        let ptr1 = ds1.ptr() as usize;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut m = Miner::new(test_cfg(false, 1, VmInitFault::None), tx, Box::new(|_| {}));
+        m.dataset = Some(Arc::new(ds1));
+
+        // Simulate stopping workers and taking dataset for rebuild on a new seed
+        let taken = m.take_reusable_dataset();
+        assert!(taken.is_some(), "Miner must reuse existing Dataset allocation across seed changes");
+        let ds2 = taken.unwrap();
+        assert_eq!(ds2.ptr() as usize, ptr1, "Dataset virtual base pointer must remain identical");
+    }
+
+    #[test]
+    fn worker_vm_ways2_falls_back_to_ways1_and_total_failure_returns_err() {
+        if !crate::aes::has_aesni() { return; }
+        let cache = Arc::new(Cache::new(b"test key 000", false).unwrap());
+        let ds = Arc::new(Dataset { mem: mem::Region::new(4096, false).unwrap() });
+
+        // 1. ways=2 VM init failure must fall back cleanly to ways=1 instead of dying!
+        let (tx1, _rx1) = std::sync::mpsc::channel();
+        let mut m1 = Miner::new(test_cfg(false, 2, VmInitFault::FailWays2), tx1, Box::new(|_| {}));
+        m1.cache = Some(cache.clone());
+        m1.dataset = Some(ds.clone());
+        let res1 = m1.spawn_workers();
+        m1.stop();
+        assert!(res1.is_ok(), "ways=2 failure must fall back to ways=1: {:?}", res1);
+
+        // 2. Total VM init failure across all workers must return Err instead of staying alive at 0 H/s!
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let mut m2 = Miner::new(test_cfg(false, 1, VmInitFault::FailAll), tx2, Box::new(|_| {}));
+        m2.cache = Some(cache);
+        m2.dataset = Some(ds);
+        let res2 = m2.spawn_workers();
+        m2.stop();
+        assert!(res2.is_err(), "all workers failing VM init must return Err, not Ok");
+
+        // 3. clear_job pauses workers so disconnected miners do not burn CPU on dead jobs
+        let (tx3, _rx3) = std::sync::mpsc::channel();
+        let mut m3 = Miner::new(test_cfg(true, 1, VmInitFault::None), tx3, Box::new(|_| {}));
+        m3.cache = Some(Arc::new(Cache::new(b"test key 000", false).unwrap()));
+        m3.spawn_workers().expect("start light worker");
+        m3.set_job(Job { session_gen: 1, id: "j1".into(), blob: vec![7u8; 76], target: 0 });
+        let t_wait = Instant::now();
+        while m3.total_hashes() == 0 && t_wait.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(m3.total_hashes() > 0, "worker must hash when job is active");
+        m3.clear_job();
+        // Wait for any single in-flight light hash (~50-70ms) to finish, then confirm 0 further hashes!
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let paused_at = m3.total_hashes();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(m3.total_hashes(), paused_at, "workers must stay paused after clear_job()");
+        m3.stop();
     }
 }

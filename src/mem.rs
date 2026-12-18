@@ -62,13 +62,15 @@ pub mod unix {
     pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 }
 
-/// A zeroed memory region. `large` tells whether explicit OS huge pages back it (or THP on Linux).
+/// A zeroed memory region. `large` tells whether explicit OS huge pages back it (or verified THP on Linux).
 pub struct Region {
     ptr: *mut u8,
     len: usize,
     pub large: bool,
     #[cfg(unix)]
     mapped_len: usize,
+    #[cfg(target_os = "linux")]
+    thp_candidate: bool,
     #[cfg(not(any(windows, unix)))]
     layout: std::alloc::Layout,
 }
@@ -104,9 +106,9 @@ impl Region {
                 let rounded = (len + HUGE_2M - 1) & !(HUGE_2M - 1);
                 let p = unix::mmap(std::ptr::null_mut(), rounded, rw, unix::MAP_PRIVATE | unix::MAP_ANON | unix::MAP_HUGETLB, -1, 0);
                 if p != unix::MAP_FAILED && !p.is_null() {
-                    return Some(Region { ptr: p as *mut u8, len, large: true, mapped_len: rounded });
+                    return Some(Region { ptr: p as *mut u8, len, large: true, mapped_len: rounded, thp_candidate: false });
                 }
-                // Unprivileged fallback: 2 MiB-aligned mmap + MADV_HUGEPAGE so Transparent Huge Pages back every PMD entry without root.
+                // Unprivileged fallback: 2 MiB-aligned mmap + MADV_HUGEPAGE, reported as large only when THP is enabled in sysfs.
                 let over = rounded + HUGE_2M;
                 let raw = unix::mmap(std::ptr::null_mut(), over, rw, unix::MAP_PRIVATE | unix::MAP_ANON, -1, 0);
                 if raw != unix::MAP_FAILED && !raw.is_null() {
@@ -120,8 +122,11 @@ impl Region {
                     if tail > 0 {
                         unix::munmap((aligned + rounded) as *mut c_void, tail);
                     }
-                    let thp_ok = unix::madvise(aligned as *mut c_void, rounded, unix::MADV_HUGEPAGE) == 0;
-                    return Some(Region { ptr: aligned as *mut u8, len, large: thp_ok, mapped_len: rounded });
+                    let sysfs_thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                        .map(|s| parse_linux_thp_enabled(&s))
+                        .unwrap_or(false);
+                    let thp_ok = unix::madvise(aligned as *mut c_void, rounded, unix::MADV_HUGEPAGE) == 0 && sysfs_thp;
+                    return Some(Region { ptr: aligned as *mut u8, len, large: thp_ok, mapped_len: rounded, thp_candidate: thp_ok });
                 }
             }
             let _ = want_large;
@@ -130,7 +135,14 @@ impl Region {
             if p == unix::MAP_FAILED || p.is_null() {
                 return None;
             }
-            Some(Region { ptr: p as *mut u8, len, large: false, mapped_len: mapped })
+            Some(Region {
+                ptr: p as *mut u8,
+                len,
+                large: false,
+                mapped_len: mapped,
+                #[cfg(target_os = "linux")]
+                thp_candidate: false,
+            })
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -154,6 +166,19 @@ impl Region {
     }
     pub fn as_u64(&self) -> *mut u64 {
         self.ptr as *mut u64
+    }
+    /// On Linux THP regions, verify actual `AnonHugePages` backing in `/proc/self/smaps` once pages are faulted in.
+    pub fn refresh_large_pages(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.thp_candidate {
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+                let start = self.ptr as usize;
+                let end = start.saturating_add(self.mapped_len);
+                if let Some(kb) = parse_smaps_anon_huge_kb(&smaps, start, end) {
+                    self.large = (kb * 1024).saturating_mul(2) >= self.len;
+                }
+            }
+        }
     }
 }
 
@@ -342,5 +367,176 @@ pub fn cpu_topology() -> Vec<CpuInfo> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         vec![]
+    }
+}
+
+pub fn parse_linux_thp_enabled(sysfs: &str) -> bool {
+    sysfs.contains("[always]") || sysfs.contains("[madvise]")
+}
+
+pub fn parse_smaps_anon_huge_kb(smaps: &str, addr_start: usize, addr_end: usize) -> Option<usize> {
+    let mut in_range = false;
+    let mut saw_header = false;
+    let mut total_kb = 0usize;
+    for line in smaps.lines() {
+        if let Some((first, rest)) = line.split_once(' ') {
+            if let Some((lo_s, hi_s)) = first.split_once('-') {
+                if !rest.is_empty() && lo_s.bytes().all(|b| b.is_ascii_hexdigit()) && hi_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo_s, 16), usize::from_str_radix(hi_s, 16)) {
+                        saw_header = true;
+                        in_range = lo < addr_end && hi > addr_start;
+                        continue;
+                    }
+                }
+            }
+        }
+        if in_range {
+            if let Some(val) = line.strip_prefix("AnonHugePages:") {
+                if let Some(num_s) = val.split_whitespace().next() {
+                    if let Ok(kb) = num_s.parse::<usize>() {
+                        total_kb = total_kb.saturating_add(kb);
+                    }
+                }
+            }
+        }
+    }
+    if saw_header { Some(total_kb) } else { None }
+}
+
+pub fn parse_cache_size(s: &str) -> Option<usize> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (num, mul) = if let Some(n) = t.strip_suffix("KB").or_else(|| t.strip_suffix("kB")).or_else(|| t.strip_suffix('K')).or_else(|| t.strip_suffix('k')) {
+        (n.trim(), 1024usize)
+    } else if let Some(n) = t.strip_suffix("MB").or_else(|| t.strip_suffix("MiB")).or_else(|| t.strip_suffix('M')).or_else(|| t.strip_suffix('m')) {
+        (n.trim(), 1024usize * 1024)
+    } else {
+        (t, 1usize)
+    };
+    let v = num.parse::<usize>().ok()?;
+    let bytes = v.checked_mul(mul)?;
+    if bytes > 0 { Some(bytes) } else { None }
+}
+
+/// Total L3 cache size in bytes across CPU complexes (Windows `GetLogicalProcessorInformationEx(RelationCache)` / Linux sysfs).
+pub fn l3_cache_bytes() -> Option<usize> {
+    #[cfg(windows)]
+    unsafe {
+        let mut len: u32 = 0;
+        sys::GetLogicalProcessorInformationEx(2, std::ptr::null_mut(), &mut len);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if sys::GetLogicalProcessorInformationEx(2, buf.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+        let mut total = 0usize;
+        let mut off = 0usize;
+        while off + 20 <= len as usize {
+            let rel = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+            if rel == 2 {
+                let level = buf[off + 8];
+                let cache_size = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                let cache_type = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap());
+                // CacheUnified (0) or CacheData (2)
+                if level == 3 && (cache_type == 0 || cache_type == 2) {
+                    total = total.saturating_add(cache_size);
+                }
+            }
+            if size == 0 {
+                break;
+            }
+            off += size;
+        }
+        if total > 0 { Some(total) } else { None }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut seen_groups = std::collections::HashSet::new();
+        let mut total = 0usize;
+        if let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") {
+            for cpu_ent in cpus.flatten() {
+                let name = cpu_ent.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if !s.starts_with("cpu") || !s[3..].bytes().all(|b| b.is_ascii_digit()) || s.len() <= 3 {
+                    continue;
+                }
+                let cache_dir = cpu_ent.path().join("cache");
+                let Ok(idxs) = std::fs::read_dir(&cache_dir) else { continue };
+                for idx_ent in idxs.flatten() {
+                    let ip = idx_ent.path();
+                    let level = std::fs::read_to_string(ip.join("level")).ok().and_then(|x| x.trim().parse::<u8>().ok());
+                    if level != Some(3) {
+                        continue;
+                    }
+                    let ctype = std::fs::read_to_string(ip.join("type")).unwrap_or_default();
+                    let ct = ctype.trim();
+                    if ct != "Unified" && ct != "Data" && !ct.is_empty() {
+                        continue;
+                    }
+                    let Some(sz) = std::fs::read_to_string(ip.join("size")).ok().and_then(|x| parse_cache_size(&x)) else {
+                        continue;
+                    };
+                    let key = std::fs::read_to_string(ip.join("shared_cpu_list"))
+                        .map(|x| x.trim().to_string())
+                        .unwrap_or_else(|_| s.to_string());
+                    if seen_groups.insert(key) {
+                        total = total.saturating_add(sz);
+                    }
+                }
+            }
+        }
+        if total > 0 { Some(total) } else { None }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_thp_parser_rejects_never_and_detects_madvise_or_always() {
+        assert!(!parse_linux_thp_enabled("always madvise [never]\n"));
+        assert!(!parse_linux_thp_enabled(""));
+        assert!(!parse_linux_thp_enabled("never"));
+        assert!(parse_linux_thp_enabled("always [madvise] never\n"));
+        assert!(parse_linux_thp_enabled("[always] madvise never\n"));
+    }
+
+    #[test]
+    fn linux_smaps_anon_huge_parser_sums_matching_vma() {
+        let smaps = "\
+7f0000000000-7f0000200000 rw-p 00000000 00:00 0 \n\
+Size:               2048 kB\n\
+AnonHugePages:      2048 kB\n\
+7f0010000000-7f0092000000 rw-p 00000000 00:00 0 \n\
+Size:            2129920 kB\n\
+Rss:             2129920 kB\n\
+AnonHugePages:   2129920 kB\n\
+7f00a0000000-7f00a0400000 rw-p 00000000 00:00 0 \n\
+AnonHugePages:      4096 kB\n";
+        assert_eq!(parse_smaps_anon_huge_kb(smaps, 0x7f0010000000, 0x7f0092000000), Some(2129920));
+        assert_eq!(parse_smaps_anon_huge_kb(smaps, 0x7f0099000000, 0x7f0099200000), Some(0));
+    }
+
+    #[test]
+    fn cache_size_parser_and_host_l3_detection() {
+        assert_eq!(parse_cache_size("12288K\n"), Some(12288 * 1024));
+        assert_eq!(parse_cache_size("32M\n"), Some(32 * 1024 * 1024));
+        assert_eq!(parse_cache_size("12582912\n"), Some(12582912));
+        assert_eq!(parse_cache_size(""), None);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let l3 = l3_cache_bytes().expect("host should report L3 cache size");
+            assert!(l3 >= 2 * 1024 * 1024, "unexpected L3 size: {}", l3);
+        }
     }
 }

@@ -286,30 +286,54 @@ unsafe fn hash1r(input: &[u8], out: &mut [u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vectors::{hex, unhex, AES1R_IN_HEX, AES1R_OUT_HEX};
+
+    #[test]
+    fn official_aes_generator_1r_vector() {
+        if !has_aesni() { return; }
+        let mut init = [0u8; 64];
+        init[..32].copy_from_slice(&unhex(AES1R_IN_HEX));
+
+        let mut st_sse = init;
+        let mut out_sse = [0u8; 64];
+        unsafe { fill1r(&mut st_sse, &mut out_sse); }
+        assert_eq!(hex(&out_sse[..32]), AES1R_OUT_HEX, "SSE fill1r official vector mismatch");
+        assert_eq!(hex(&st_sse[..32]), AES1R_OUT_HEX, "SSE fill1r state mismatch");
+
+        let mut st_disp = init;
+        let mut out_disp = [0u8; 64];
+        fill_aes_1rx4(&mut st_disp, &mut out_disp);
+        assert_eq!(out_disp, out_sse, "dispatched fill_aes_1rx4 != SSE fill1r");
+        assert_eq!(st_disp, st_sse, "dispatched state != SSE state");
+    }
 
     #[test]
     fn vaes_matches_sse_aesni_bit_for_bit() {
         if !has_aesni() { return; }
-        let mut st_a = [0u8; 64];
-        for (i, b) in st_a.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(37).wrapping_add(11); }
-        let mut st_b = st_a;
-        let mut buf_a = vec![0u8; 4096];
-        let mut buf_b = vec![0u8; 4096];
-        unsafe { fill1r(&mut st_a, &mut buf_a); }
-        fill_aes_1rx4(&mut st_b, &mut buf_b);
-        assert_eq!(st_a, st_b, "fill1r state mismatch");
-        assert_eq!(buf_a, buf_b, "fill1r output mismatch");
+        let mut seed_st = [0u8; 64];
+        for (i, b) in seed_st.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(37).wrapping_add(11); }
 
-        let mut h_a = [0u8; 64];
-        let mut h_b = [0u8; 64];
-        unsafe { hash1r(&buf_a, &mut h_a); }
-        hash_aes_1rx4(&buf_a, &mut h_b);
-        assert_eq!(h_a, h_b, "hash1r output mismatch");
+        for len in [64usize, 192, 2176, 4096] {
+            let mut st_a = seed_st;
+            let mut st_b = seed_st;
+            let mut buf_a = vec![0u8; len];
+            let mut buf_b = vec![0u8; len];
+            unsafe { fill1r(&mut st_a, &mut buf_a); }
+            fill_aes_1rx4(&mut st_b, &mut buf_b);
+            assert_eq!(st_a, st_b, "fill1r state mismatch at len={}", len);
+            assert_eq!(buf_a, buf_b, "fill1r output mismatch at len={}", len);
 
-        let mut p4_a = vec![0u8; 2176];
-        let mut p4_b = vec![0u8; 2176];
-        unsafe { fill4r(&st_a, &mut p4_a); }
-        fill_aes_4rx4(&st_a, &mut p4_b);
-        assert_eq!(p4_a, p4_b, "fill4r output mismatch");
+            let mut h_a = [0u8; 64];
+            let mut h_b = [0u8; 64];
+            unsafe { hash1r(&buf_a, &mut h_a); }
+            hash_aes_1rx4(&buf_a, &mut h_b);
+            assert_eq!(h_a, h_b, "hash1r output mismatch at len={}", len);
+
+            let mut p4_a = vec![0u8; len];
+            let mut p4_b = vec![0u8; len];
+            unsafe { fill4r(&st_a, &mut p4_a); }
+            fill_aes_4rx4(&st_a, &mut p4_b);
+            assert_eq!(p4_a, p4_b, "fill4r output mismatch at len={}", len);
+        }
     }
 }

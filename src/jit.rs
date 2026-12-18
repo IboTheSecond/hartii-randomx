@@ -7,7 +7,7 @@ use crate::mem::unix;
 use crate::superscalar::*;
 use crate::vm::{Decoded, Kind};
 
-/// Executable memory (RWX; the JITs rewrite it between runs on the same thread).
+/// Write-once W^X executable code buffer (allocated RW, copied once, then locked RX).
 pub struct CodeBuf {
     ptr: *mut u8,
     cap: usize,
@@ -19,7 +19,7 @@ impl CodeBuf {
     pub fn new(cap: usize) -> Option<CodeBuf> {
         #[cfg(windows)]
         unsafe {
-            let p = sys::VirtualAlloc(std::ptr::null_mut(), cap, sys::MEM_COMMIT | sys::MEM_RESERVE, sys::PAGE_EXECUTE_READWRITE);
+            let p = sys::VirtualAlloc(std::ptr::null_mut(), cap, sys::MEM_COMMIT | sys::MEM_RESERVE, sys::PAGE_READWRITE);
             if p.is_null() {
                 return None;
             }
@@ -30,7 +30,7 @@ impl CodeBuf {
             let p = unix::mmap(
                 std::ptr::null_mut(),
                 cap,
-                unix::PROT_READ | unix::PROT_WRITE | unix::PROT_EXEC,
+                unix::PROT_READ | unix::PROT_WRITE,
                 unix::MAP_PRIVATE | unix::MAP_ANON,
                 -1,
                 0,
@@ -46,14 +46,26 @@ impl CodeBuf {
             None
         }
     }
-    pub fn load(&mut self, code: &[u8]) -> *const u8 {
+    pub fn load(&mut self, code: &[u8]) -> Option<*const u8> {
         assert!(code.len() <= self.cap, "jit buffer too small");
         unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), self.ptr, code.len());
             #[cfg(windows)]
-            sys::FlushInstructionCache(sys::GetCurrentProcess(), self.ptr as *const _, code.len());
+            {
+                let mut old = 0u32;
+                if sys::VirtualProtect(self.ptr as *mut _, self.cap, sys::PAGE_EXECUTE_READ, &mut old) == 0 {
+                    return None;
+                }
+                sys::FlushInstructionCache(sys::GetCurrentProcess(), self.ptr as *const _, code.len());
+            }
+            #[cfg(unix)]
+            {
+                if unix::mprotect(self.ptr as *mut _, self.cap, unix::PROT_READ | unix::PROT_EXEC) != 0 {
+                    return None;
+                }
+            }
         }
-        self.ptr
+        Some(self.ptr)
     }
 }
 impl Drop for CodeBuf {
@@ -171,7 +183,7 @@ pub fn build_item_jit(progs: &[SsProgram]) -> Option<ItemJit> {
     }
     a.ret();
     let mut code = CodeBuf::new(a.buf.len().max(4096) + 4096)?;
-    let p = code.load(&a.buf);
+    let p = code.load(&a.buf)?;
     let func: ItemFn = unsafe { std::mem::transmute(p) };
     Some(ItemJit { _code: code, func })
 }
@@ -529,8 +541,8 @@ pub fn emit_region_ds(a: &mut Asm, dec: &Decoded, opts: &Opts, mode: Mode, ds_im
             }
             Kind::Nop => {}
         }
-        // Speculative early DRAM prefetch: as soon as the last Cbranch and last write to rr2/rr3 finish,
-        // issue the next dataset cache-line prefetch ~40-120 instructions ahead of the iteration tail.
+        // Speculative early DRAM prefetch: once the final Cbranch and final write to rr2/rr3 finish (~14% of programs,
+        // mean ~12 instructions before the loop tail), issue the next dataset cache-line prefetch early.
         if opts.prefetch != 0 && dec.early_prefetch_after == Some(i) {
             a.load32(RAX, mem(RBP, co + O_MX));
             a.xor_rr32(RAX, r(rr2));
@@ -647,7 +659,9 @@ impl ProgJit {
             std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr.add(EPI2_OFF), a.buf.len());
             if wx {
                 let mut old = 0u32;
-                sys::VirtualProtect(pj.ptr as *mut _, pj.cap, sys::PAGE_EXECUTE_READ, &mut old);
+                if sys::VirtualProtect(pj.ptr as *mut _, pj.cap, sys::PAGE_EXECUTE_READ, &mut old) == 0 {
+                    return None;
+                }
             }
             let _ = &mut pj;
             Some(pj)
@@ -669,7 +683,9 @@ impl ProgJit {
             emit_epilogue2(&mut a);
             std::ptr::copy_nonoverlapping(a.buf.as_ptr(), pj.ptr.add(EPI2_OFF), a.buf.len());
             if wx {
-                unix::mprotect(pj.ptr as *mut _, pj.cap, unix::PROT_READ | unix::PROT_EXEC);
+                if unix::mprotect(pj.ptr as *mut _, pj.cap, unix::PROT_READ | unix::PROT_EXEC) != 0 {
+                    return None;
+                }
             }
             let _ = &mut pj;
             Some(pj)
@@ -713,11 +729,11 @@ impl ProgJit {
             let span = (REGION_OFF + len + 4095) & !4095;
             let mut old = 0u32;
             if self.wx {
-                sys::VirtualProtect(self.ptr as *mut _, span, sys::PAGE_READWRITE, &mut old);
+                assert!(sys::VirtualProtect(self.ptr as *mut _, span, sys::PAGE_READWRITE, &mut old) != 0, "VirtualProtect RW failed");
             }
             std::ptr::copy_nonoverlapping(self.asm.buf.as_ptr(), self.ptr.add(REGION_OFF), len);
             if self.wx {
-                sys::VirtualProtect(self.ptr as *mut _, span, sys::PAGE_EXECUTE_READ, &mut old);
+                assert!(sys::VirtualProtect(self.ptr as *mut _, span, sys::PAGE_EXECUTE_READ, &mut old) != 0, "VirtualProtect RX failed");
             }
             sys::FlushInstructionCache(sys::GetCurrentProcess(), self.ptr as *const _, REGION_OFF + len);
         }
@@ -725,11 +741,11 @@ impl ProgJit {
         unsafe {
             let span = (REGION_OFF + len + 4095) & !4095;
             if self.wx {
-                unix::mprotect(self.ptr as *mut _, span, unix::PROT_READ | unix::PROT_WRITE);
+                assert_eq!(unix::mprotect(self.ptr as *mut _, span, unix::PROT_READ | unix::PROT_WRITE), 0, "mprotect RW failed");
             }
             std::ptr::copy_nonoverlapping(self.asm.buf.as_ptr(), self.ptr.add(REGION_OFF), len);
             if self.wx {
-                unix::mprotect(self.ptr as *mut _, span, unix::PROT_READ | unix::PROT_EXEC);
+                assert_eq!(unix::mprotect(self.ptr as *mut _, span, unix::PROT_READ | unix::PROT_EXEC), 0, "mprotect RX failed");
             }
         }
         unsafe { std::mem::transmute(self.ptr) }
@@ -744,6 +760,56 @@ impl Drop for ProgJit {
         #[cfg(unix)]
         unsafe {
             unix::munmap(self.ptr as *mut _, self.cap);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_jit_codebuf_is_rx_not_rwx() {
+        let progs = build_programs(b"test key 000");
+        let ij = build_item_jit(&progs).expect("build_item_jit");
+        let addr = ij.func as usize;
+        #[cfg(windows)]
+        unsafe {
+            #[repr(C)]
+            struct MemoryBasicInformation {
+                base_address: *mut std::ffi::c_void,
+                allocation_base: *mut std::ffi::c_void,
+                allocation_protect: u32,
+                partition_id: u16,
+                region_size: usize,
+                state: u32,
+                protect: u32,
+                type_: u32,
+            }
+            extern "system" {
+                fn VirtualQuery(addr: *const std::ffi::c_void, buf: *mut MemoryBasicInformation, len: usize) -> usize;
+            }
+            let mut mbi: MemoryBasicInformation = std::mem::zeroed();
+            let got = VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MemoryBasicInformation>());
+            assert!(got > 0, "VirtualQuery failed");
+            assert_eq!(mbi.protect, sys::PAGE_EXECUTE_READ, "ItemJit must be RX (W^X), got protect=0x{:x}", mbi.protect);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+            let mut found = None;
+            for line in maps.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(range) = parts.next() else { continue };
+                let Some(perms) = parts.next() else { continue };
+                let Some((lo, hi)) = range.split_once('-') else { continue };
+                let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16)) else { continue };
+                if addr >= lo && addr < hi {
+                    found = Some(perms.to_string());
+                    break;
+                }
+            }
+            assert_eq!(found.as_deref(), Some("r-xp"), "ItemJit must be r-xp (W^X)");
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::mem::{self, Region};
 use crate::superscalar::{build_programs, SsProgram};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const DATASET_ITEMS: u64 = (2147483648 + 33554368) / 64; // 34078718
+pub const DATASET_ITEMS: u64 = (2147483648 + 33554368) / 64; // 34078719 items (0..=34078718)
 pub const DATASET_BYTES: usize = DATASET_ITEMS as usize * 64;
 
 pub struct Cache {
@@ -47,10 +47,11 @@ impl Dataset {
         self.mem.ptr()
     }
     pub fn item(&self, i: u64) -> &[u64] {
+        assert!(i < DATASET_ITEMS, "dataset item index out of range");
         unsafe { std::slice::from_raw_parts((self.mem.ptr() as *const u64).add(i as usize * 8), 8) }
     }
     /// Build with `threads` threads. `cpus` (optional) gives logical CPU indices to pin worker k to.
-    pub fn build(&self, cache: &Cache, threads: usize, cpus: &[usize]) {
+    pub fn build(&mut self, cache: &Cache, threads: usize, cpus: &[usize]) {
         let next = AtomicU64::new(0);
         const CHUNK: u64 = 1 << 14;
         let base = self.mem.ptr() as usize;
@@ -73,5 +74,6 @@ impl Dataset {
                 });
             }
         });
+        self.mem.refresh_large_pages();
     }
 }
