@@ -550,12 +550,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(m3.total_hashes() > 0, "worker must hash when job is active");
+        let before_clear = m3.total_hashes();
         m3.clear_job();
-        // Wait for any single in-flight light hash (~50-70ms) to finish, then confirm 0 further hashes!
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        let paused_at = m3.total_hashes();
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        assert_eq!(m3.total_hashes(), paused_at, "workers must stay paused after clear_job()");
+        // Wait for at most one in-flight light hash to finish (on loaded 2-vCPU CI runners a light hash
+        // can take 150-400ms), then confirm 0 further hashes for 250ms!
+        let settle_deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut stable_at = m3.total_hashes();
+        let mut stable_since = Instant::now();
+        while Instant::now() < settle_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let cur = m3.total_hashes();
+            if cur != stable_at {
+                stable_at = cur;
+                stable_since = Instant::now();
+            } else if stable_since.elapsed() >= std::time::Duration::from_millis(250) {
+                break;
+            }
+        }
+        assert!(
+            stable_at <= before_clear + 1,
+            "at most one in-flight hash may finish after clear_job() (before={before_clear}, after={stable_at})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(m3.total_hashes(), stable_at, "workers must stay paused after clear_job()");
         m3.stop();
     }
 }
