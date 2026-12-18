@@ -56,8 +56,6 @@ pub fn fill_aes_1rx4(state: &mut [u8; 64], out: &mut [u8]) {
 
 #[target_feature(enable = "vaes,avx2,aes,sse2")]
 unsafe fn fill1r_vaes(state: &mut [u8; 64], out: &mut [u8]) {
-    let k01 = _mm256_set_m128i(kk(&GEN1R[1]), kk(&GEN1R[0]));
-    let k23 = _mm256_set_m128i(kk(&GEN1R[3]), kk(&GEN1R[2]));
     let sp = state.as_mut_ptr() as *mut __m128i;
     let mut s0 = _mm_loadu_si128(sp);
     let mut s1 = _mm_loadu_si128(sp.add(1));
@@ -68,7 +66,6 @@ unsafe fn fill1r_vaes(state: &mut [u8; 64], out: &mut [u8]) {
     // Pack even/odd lanes: s0,s2 use aesdec; s1,s3 use aesenc -> 2x YMM instructions per 64 bytes!
     let k_dec = _mm256_set_m128i(kk(&GEN1R[2]), kk(&GEN1R[0]));
     let k_enc = _mm256_set_m128i(kk(&GEN1R[3]), kk(&GEN1R[1]));
-    let _ = (k01, k23);
     let mut v_dec = _mm256_set_m128i(s2, s0);
     let mut v_enc = _mm256_set_m128i(s3, s1);
     while p < end {
@@ -221,10 +218,14 @@ pub fn hash_aes_1rx4(input: &[u8], out: &mut [u8; 64]) {
 unsafe fn hash1r_vaes(input: &[u8], out: &mut [u8; 64]) {
     let mut v_enc = _mm256_set_m128i(kk(&HASH_STATE[2]), kk(&HASH_STATE[0]));
     let mut v_dec = _mm256_set_m128i(kk(&HASH_STATE[3]), kk(&HASH_STATE[1]));
+    let n = input.len() / 16;
     let mut p = input.as_ptr() as *const __m128i;
-    let end = p.add(input.len() / 16);
+    let end = p.add(n);
+    let pf_limit = if n > 32 { p.add(n - 32) } else { p };
     while p < end {
-        _mm_prefetch((p as *const i8).add(512), _MM_HINT_T0);
+        if p < pf_limit {
+            _mm_prefetch(p.add(32) as *const i8, _MM_HINT_T0);
+        }
         let d_enc = _mm256_set_m128i(_mm_loadu_si128(p.add(2)), _mm_loadu_si128(p));
         let d_dec = _mm256_set_m128i(_mm_loadu_si128(p.add(3)), _mm_loadu_si128(p.add(1)));
         v_enc = _mm256_aesenc_epi128(v_enc, d_enc);
@@ -250,10 +251,14 @@ unsafe fn hash1r(input: &[u8], out: &mut [u8; 64]) {
     let mut s1 = kk(&HASH_STATE[1]);
     let mut s2 = kk(&HASH_STATE[2]);
     let mut s3 = kk(&HASH_STATE[3]);
+    let n = input.len() / 16;
     let mut p = input.as_ptr() as *const __m128i;
-    let end = p.add(input.len() / 16);
+    let end = p.add(n);
+    let pf_limit = if n > 32 { p.add(n - 32) } else { p };
     while p.add(16) <= end {
-        _mm_prefetch((p as *const i8).add(512), _MM_HINT_T0);
+        if p < pf_limit {
+            _mm_prefetch(p.add(32) as *const i8, _MM_HINT_T0);
+        }
         for off in [0usize, 4, 8, 12] {
             s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(p.add(off)));
             s1 = _mm_aesdec_si128(s1, _mm_loadu_si128(p.add(off + 1)));

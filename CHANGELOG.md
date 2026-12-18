@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.4.0 (2026-12-18) — Worker/Stratum Hardening, Coalesced Event Loop, CLI Strictness & Status API Fixes
+- **Miner engine & lifecycle (`src/miner.rs`):**
+  - Hoisted `blob2` buffer allocation out of the `worker_loop2` hot loop, updating it via `clone_from` only when job generation changes (`g != seen_gen`).
+  - Added an `abort: Arc<AtomicBool>` signal checked inside both `spawn_workers` ready-wait loops; on thread-spawn failure, `abort` is set, spawned workers are joined, and `seed` is cleared before returning `Err`.
+  - Implemented `Drop for Miner` calling `stop_workers()` to guarantee clean worker thread teardown on early exit or unwind.
+  - Added `Miner::worker_count(&self) -> usize` tracking live started workers and clamped `Miner::set_active()` to `live_workers`.
+- **AES engine (`src/aes.rs`):**
+  - Removed unused `k01`/`k23` round-key setup in `fill1r_vaes`.
+  - Bounded `_mm_prefetch` 512-byte lookahead strictly inside the input slice (`pf_limit`) in both `hash1r_vaes` and `hash1r` so prefetch pointers never advance past `end`.
+- **Stratum client (`src/stratum.rs`):**
+  - Validated JSON-RPC `id` values are finite, non-negative integers `<= 2^53` via `parse_rpc_id` (used for both login and reader replies).
+  - Required `result` to be a JSON object (`J::Obj`) when `error` is null so malformed `result: null`, missing `result`, or non-object replies never count as accepted shares.
+  - Surfaced sanitized non-OK `status` strings (and malformed reply reasons) as the error message when `error` is null, and rejected non-string `status` values.
+  - Required a non-empty string `id` on Stratum login responses and implemented `Drop for Stratum` calling `self.close()`.
+  - Simplified `poll_line` to a single `fill_buf()` call per loop iteration with `saturating_add` length checks.
+- **Event loop, CLI & tuner (`src/main.rs`):**
+  - Drained all queued `ev_rx` events per loop iteration before `rpc.check_timeouts()`, coalescing consecutive `Event::Job` messages so only the latest job is applied (while still recording RX timestamps for every received event).
+  - Reset `last_status` and `last_hashes` (and the HTTP rate window) on login and after seed changes, and skipped `gov.update(hr)` when the elapsed window `dt < 5.0` s.
+  - Reported `m.worker_count()` in `live_status.threads` and capped `gov.max` (and `gov.active`) to `m.worker_count()`.
+  - Added `parse_pool_addr` to strip `[`/`]` around bracketed IPv6 hosts and reject unbracketed ambiguous colons, empty hosts, and port `0`.
+  - Added `BOOL_FLAGS`/`VALUE_FLAGS` whitelists in `Args::parse`, returning an error (exit code `2`) on unknown `--*` flags or missing flag values.
+  - Restricted `cmd_tune` to `jit` or `threads` (exit code `2` otherwise), honored `--no-pin` in `tune threads`, and skipped writing `hartii-rx.tune` when `best.2 <= 0.0`.
+- **HTTP status server (`src/status.rs`):**
+  - Reused the cloned `Option<Arc<Shared>>` snapshot inside `LiveStatus::snapshot` to avoid reacquiring `miner_shared` while holding `rate_window`.
+  - Added a 2 s `write_timeout`, accepted `?query` strings on `/status`, `/api/status`, and `/`, and removed unused duplicate `status::spawn`.
+- **Tests & docs (`src/stratum.rs`, `src/main.rs`, `Cargo.toml`, `README.md`, `CHANGELOG.md`):**
+  - Added unit tests for malformed Stratum `result: null` / missing / non-object / sanitized non-OK `status` replies and `id` bounds, empty login session `id` rejection, `Args::parse` unknown-flag and missing-value rejection, and IPv4/hostname/IPv6 pool address splitting.
+  - Bumped crate version to `1.4.0` (measured benchmarks in `README.md` remain labeled at the version on which they were measured; no new benchmark numbers claimed).
+
 ## 1.3.0 (2026-12-18) — Stratum Hardening, Dataset Memory Reuse, L3-Aware Threading & Built-In CI Vector/JIT Suite
 - **Stratum reliability, timeouts & hostile-input bounds (`src/stratum.rs`, `src/json.rs`, `src/main.rs`, `src/miner.rs`):**
   - Added explicit TCP connect (10 s), login handshake (15 s), socket write (10 s), reader tick (2 s), unanswered submit/keepalive RPC reply (30 s), and pool idle silence (90 s) timeouts so silent or half-open pools trigger clean reconnects instead of hanging login or swallowing shares.

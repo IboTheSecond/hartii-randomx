@@ -1,4 +1,4 @@
-# hartii-rx (hartii-randomx v1.3.0)
+# hartii-rx (hartii-randomx v1.4.0)
 
 Pure-Rust Monero (RandomX `rx/0`) CPU miner with a hand-written self-modifying x86-64 JIT compiler, 256-bit VAES (AVX2) 1R/4R dual-lane AES engines, Windows + Linux 2 MiB Huge Pages with in-place 2.18 GiB dataset reuse across seed changes, L3-cache-aware hybrid P/E-core thread pinning, resilient Stratum networking, and a live localhost HTTP JSON status API.
 
@@ -68,7 +68,7 @@ Notes:
 
 ## Verification
 
-- `cargo test --release --offline` (on Windows GNU: `cargo +stable-x86_64-pc-windows-gnu test --release --offline`) — runs 35 built-in unit & integration tests in ~5 s on both Windows and Linux CI: official RandomX vectors (`a`–`c` + `1f` `ISUB_R` 31-byte key edge case through light interpreter, x86-64 `Vm` JIT, and 2-way `Vm2` JIT), `AesGenerator1R`, 10 `SuperscalarHash` generator program hashes, Argon2d cache words & AVX2/scalar parity, multi-program Win64/SysV JIT-vs-`decode_raw` differential checks across all 4 IEEE-754 rounding modes & MXCSR preservation, VAES-vs-SSE parity, W^X `CodeBuf` protection, JSON depth/fuzz bounds, Stratum timeouts/line-cap/session-gen/backoff/sanitization, live `/status`, L3 auto-thread sizing, dataset memory reuse, and VM fallback.
+- `cargo test --release --offline` (on Windows GNU: `cargo +stable-x86_64-pc-windows-gnu test --release --offline`) — runs 39 built-in unit & integration tests in ~5 s on both Windows and Linux CI: official RandomX vectors (`a`–`c` + `1f` `ISUB_R` 31-byte key edge case through light interpreter, x86-64 `Vm` JIT, and 2-way `Vm2` JIT), `AesGenerator1R`, 10 `SuperscalarHash` generator program hashes, Argon2d cache words & AVX2/scalar parity, multi-program Win64/SysV JIT-vs-`decode_raw` differential checks across all 4 IEEE-754 rounding modes & MXCSR preservation, VAES-vs-SSE parity, W^X `CodeBuf` protection, JSON depth/fuzz bounds, Stratum timeouts/line-cap/session-gen/backoff/sanitization, live `/status`, L3 auto-thread sizing, dataset memory reuse, and VM fallback.
 - `hartii-rx test` — builds full 2.18 GiB datasets and verifies all official `tevador/RandomX` vectors (`a`–`e` + `1f`, 3,000 dataset items JIT vs reference, 150 interleaved 2-way pairs).
 - `hartii-rx diff --cases 200` — differential fuzzing of 1-way JIT (all 4 `Opts` variants) and 2-way interleaved `Vm2` against the pass-free `decode_raw` reference interpreter across all four IEEE-754 rounding modes (`0` mismatches).
 

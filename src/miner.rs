@@ -69,6 +69,7 @@ pub struct Miner {
     pub cfg: Config,
     pub shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    live_workers: usize,
     cache: Option<Arc<Cache>>,
     dataset: Option<Arc<Dataset>>,
     seed: Vec<u8>,
@@ -123,7 +124,7 @@ impl Miner {
             active: AtomicUsize::new(cfg.threads),
         });
         let nonce_base = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u32).unwrap_or(0)).wrapping_mul(2654435761);
-        Miner { cfg, shared, workers: vec![], cache: None, dataset: None, seed: vec![], tx, nonce_base, log }
+        Miner { cfg, shared, workers: vec![], live_workers: 0, cache: None, dataset: None, seed: vec![], tx, nonce_base, log }
     }
 
     fn stop_workers(&mut self) {
@@ -131,6 +132,7 @@ impl Miner {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+        self.live_workers = 0;
         self.shared.stop.store(false, Ordering::SeqCst);
     }
 
@@ -183,6 +185,7 @@ impl Miner {
         let ready = Arc::new(AtomicUsize::new(0));
         let started_ok = Arc::new(AtomicUsize::new(0));
         let fallbacks = Arc::new(AtomicUsize::new(0));
+        let abort = Arc::new(AtomicBool::new(false));
         let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let fault = self.cfg.vm_fault;
 
@@ -201,9 +204,10 @@ impl Miner {
             let ready = ready.clone();
             let started_ok = started_ok.clone();
             let fallbacks = fallbacks.clone();
+            let abort_t = abort.clone();
             let first_err = first_err.clone();
 
-            let h = std::thread::Builder::new().name(format!("rx-{}", t)).spawn(move || {
+            let h = match std::thread::Builder::new().name(format!("rx-{}", t)).spawn(move || {
                 if let Some(c) = cpu {
                     mem::pin_current_thread(c);
                 }
@@ -221,7 +225,13 @@ impl Miner {
                             let rank = started_ok.fetch_add(1, Ordering::SeqCst);
                             ready.fetch_add(1, Ordering::SeqCst);
                             while ready.load(Ordering::Acquire) < n {
+                                if abort_t.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            if abort_t.load(Ordering::Acquire) {
+                                return;
                             }
                             let live_n = started_ok.load(Ordering::Acquire).max(1);
                             worker_loop2(&mut vm2, &shared, &tx, rank, live_n, base);
@@ -256,12 +266,26 @@ impl Miner {
                 let rank = started_ok.fetch_add(1, Ordering::SeqCst);
                 ready.fetch_add(1, Ordering::SeqCst);
                 while ready.load(Ordering::Acquire) < n {
+                    if abort_t.load(Ordering::Acquire) {
+                        return;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if abort_t.load(Ordering::Acquire) {
+                    return;
                 }
                 let live_n = started_ok.load(Ordering::Acquire).max(1);
                 worker_loop(&mut vm, &shared, &tx, rank, live_n, base);
                 let _keep = (&dataset, &cache);
-            }).map_err(|e| e.to_string())?;
+            }) {
+                Ok(h) => h,
+                Err(e) => {
+                    abort.store(true, Ordering::SeqCst);
+                    self.stop_workers();
+                    self.seed.clear();
+                    return Err(format!("spawn worker rx-{}: {}", t, e));
+                }
+            };
             self.workers.push(h);
         }
         while ready.load(Ordering::SeqCst) < n {
@@ -278,6 +302,7 @@ impl Miner {
         if fb > 0 {
             (self.log)(&format!("note: {} worker(s) fell back from 2-way to 1-way VM", fb));
         }
+        self.live_workers = live_n;
         self.shared.active.store(live_n, Ordering::SeqCst);
         if live_n < n {
             let why = first_err.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "VM init failed".into());
@@ -310,8 +335,12 @@ impl Miner {
         *self.shared.job.lock().unwrap() = Some(Arc::new(job));
         self.shared.gen.fetch_add(1, Ordering::SeqCst);
     }
+    pub fn worker_count(&self) -> usize {
+        self.live_workers
+    }
     pub fn set_active(&self, n: usize) {
-        self.shared.active.store(n.clamp(1, self.cfg.threads), Ordering::Relaxed);
+        let max = self.live_workers.max(1);
+        self.shared.active.store(n.clamp(1, max), Ordering::Relaxed);
     }
     pub fn active(&self) -> usize {
         self.shared.active.load(Ordering::Relaxed)
@@ -330,10 +359,17 @@ impl Miner {
     }
 }
 
+impl Drop for Miner {
+    fn drop(&mut self) {
+        self.stop_workers();
+    }
+}
+
 fn worker_loop2(vm: &mut Vm2, shared: &Shared, tx: &Sender<Share>, t: usize, n: usize, base: u32) {
     let mut seen_gen = u64::MAX;
     let mut job: Option<Arc<Job>> = None;
     let mut blob: Vec<u8> = vec![];
+    let mut blob2: Vec<u8> = vec![];
     let mut nonce = base.wrapping_add(t as u32);
     while !shared.stop.load(Ordering::Relaxed) {
         if t >= shared.active.load(Ordering::Relaxed) {
@@ -344,13 +380,16 @@ fn worker_loop2(vm: &mut Vm2, shared: &Shared, tx: &Sender<Share>, t: usize, n: 
         if g != seen_gen {
             job = shared.job.lock().unwrap().clone();
             seen_gen = g;
-            if let Some(j) = &job { blob = j.blob.clone(); nonce = base.wrapping_add(t as u32); }
+            if let Some(j) = &job {
+                blob.clone_from(&j.blob);
+                blob2.clone_from(&blob);
+                nonce = base.wrapping_add(t as u32);
+            }
         }
         let j = match &job {
             Some(j) if blob.len() >= NONCE_OFFSET + 4 => j.clone(),
             _ => { std::thread::sleep(std::time::Duration::from_millis(20)); continue; }
         };
-        let mut blob2 = blob.clone();
         let n2 = nonce.wrapping_add(n as u32);
         blob[NONCE_OFFSET..NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
         blob2[NONCE_OFFSET..NONCE_OFFSET + 4].copy_from_slice(&n2.to_le_bytes());

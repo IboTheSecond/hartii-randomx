@@ -116,7 +116,8 @@ impl LiveStatus {
     pub fn snapshot(&self) -> Snapshot {
         use std::sync::atomic::Ordering::Relaxed;
         let connected = self.connected.load(Relaxed);
-        let (total_hashes, active_workers) = match self.miner_shared.lock().ok().and_then(|g| g.clone()) {
+        let miner_sh = self.miner_shared.lock().ok().and_then(|g| g.clone());
+        let (total_hashes, active_workers) = match &miner_sh {
             Some(sh) => {
                 let sum: u64 = sh.counters.iter().map(|c| c.0.load(Relaxed)).sum();
                 (sum + self.extra_hashes.load(Relaxed), sh.active.load(Relaxed))
@@ -128,7 +129,7 @@ impl LiveStatus {
         } else {
             if let Ok(mut w) = self.rate_window.lock() {
                 let dt = w.1.elapsed().as_secs_f64();
-                if dt >= 2.0 && total_hashes >= w.0 && self.miner_shared.lock().map(|g| g.is_some()).unwrap_or(false) {
+                if dt >= 2.0 && total_hashes >= w.0 && miner_sh.is_some() {
                     let hr = (total_hashes - w.0) as f64 / dt;
                     self.set_hashrate(hr);
                     *w = (total_hashes, std::time::Instant::now());
@@ -164,13 +165,18 @@ pub fn spawn_live(port: u16, state: Arc<LiveStatus>) -> Result<u16, String> {
         for conn in listener.incoming() {
             let mut stream = match conn { Ok(s) => s, Err(_) => continue };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
             let mut buf = [0u8; 512];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
             let first = req.lines().next().unwrap_or("");
-            let ok_path = first.starts_with("GET /status ")
-                || first.starts_with("GET /api/status ")
-                || first.starts_with("GET / ");
+            let target = first
+                .strip_prefix("GET ")
+                .and_then(|r| r.split_once(' '))
+                .map(|(path, _)| path)
+                .unwrap_or("");
+            let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+            let ok_path = path == "/status" || path == "/api/status" || path == "/";
             let (status, body) = if ok_path {
                 ("200 OK", state.snapshot().to_json())
             } else {
@@ -184,42 +190,6 @@ pub fn spawn_live(port: u16, state: Arc<LiveStatus>) -> Result<u16, String> {
         }
     });
     Ok(bound)
-}
-
-/// Bind `127.0.0.1:<port>` and serve `GET /status` or `GET /api/status` on a background thread.
-pub fn spawn(port: u16, state: Arc<Mutex<Snapshot>>) -> Result<(), String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("http status bind 127.0.0.1:{}: {}", port, e))?;
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let mut stream = match conn {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = [0u8; 512];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-            let first = req.lines().next().unwrap_or("");
-            let ok_path = first.starts_with("GET /status ")
-                || first.starts_with("GET /api/status ")
-                || first.starts_with("GET / ");
-            let (status, body) = if ok_path {
-                let body = state.lock().map(|g| g.to_json()).unwrap_or_else(|_| "{}\n".into());
-                ("200 OK", body)
-            } else {
-                ("404 Not Found", "{\"error\":\"not found\"}\n".into())
-            };
-            let resp = format!(
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                status,
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-    Ok(())
 }
 
 #[cfg(test)]
@@ -273,7 +243,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
 
         let mut s = std::net::TcpStream::connect(("127.0.0.1", bound_port)).expect("connect status");
-        s.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        s.write_all(b"GET /status?t=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         let body = resp.split("\r\n\r\n").nth(1).expect("http body");

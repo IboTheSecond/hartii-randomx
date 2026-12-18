@@ -197,37 +197,67 @@ enum PollErr {
     Io(String),
 }
 
+fn parse_rpc_id(v: &J) -> Option<u64> {
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let n = v.num()?;
+    if n.is_finite() && n >= 0.0 && n <= MAX_SAFE_INT && n.fract() == 0.0 {
+        Some(n as u64)
+    } else {
+        None
+    }
+}
+
+fn parse_reply(m: &J) -> Option<(u64, bool, String)> {
+    let id = m.get("id").and_then(parse_rpc_id)?;
+    let err = m
+        .get("error")
+        .filter(|e| !e.is_null())
+        .map(|e| json::sanitize_terminal(e.get("message").and_then(|x| x.str()).unwrap_or("error"), 160));
+    let (status_ok, status_err) = match &err {
+        Some(_) => (false, None),
+        None => match m.get("result") {
+            Some(J::Obj(_)) => match m.get("result").and_then(|r| r.get("status")) {
+                None => (true, None),
+                Some(J::Str(s)) if s == "OK" || s == "KEEPALIVED" => (true, None),
+                Some(J::Str(s)) => (false, Some(json::sanitize_terminal(s, 160))),
+                Some(_) => (false, Some("malformed pool reply: invalid status".to_string())),
+            },
+            _ => (false, Some("malformed pool reply: missing result object".to_string())),
+        },
+    };
+    let ok = err.is_none() && status_ok;
+    let msg = err.or(status_err).unwrap_or_default();
+    Some((id, ok, msg))
+}
+
 /// Read up to one `\n`-terminated line without losing partial bytes across `WouldBlock`/`TimedOut`
 /// ticks and enforcing `max_len` strictly before growing the buffer.
 fn poll_line<R: BufRead>(rd: &mut R, pending: &mut Vec<u8>, max_len: usize) -> Result<Option<String>, PollErr> {
     loop {
         let (found_nl, take_n, too_long) = match rd.fill_buf() {
             Ok(&[]) => return Err(PollErr::Eof),
-            Ok(chunk) => match chunk.iter().position(|&b| b == b'\n') {
-                Some(pos) => {
-                    let n = pos + 1;
-                    (true, n, pending.len() + n > max_len)
+            Ok(chunk) => {
+                let (found_nl, n) = match chunk.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (true, pos + 1),
+                    None => (false, chunk.len()),
+                };
+                let too_long = pending.len().saturating_add(n) > max_len;
+                if !too_long {
+                    pending.extend_from_slice(&chunk[..n]);
                 }
-                None => {
-                    let n = chunk.len();
-                    (false, n, pending.len() + n > max_len)
-                }
-            },
+                (found_nl, n, too_long)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                 return Ok(None);
             }
             Err(e) => return Err(PollErr::Io(e.to_string())),
         };
+        rd.consume(take_n);
         if too_long {
-            rd.consume(take_n);
             pending.clear();
             return Err(PollErr::TooLong);
         }
-        if let Ok(chunk) = rd.fill_buf() {
-            pending.extend_from_slice(&chunk[..take_n]);
-        }
-        rd.consume(take_n);
         if found_nl {
             let bytes = std::mem::take(pending);
             let s = String::from_utf8(bytes).map_err(|_| PollErr::Io("pool sent invalid UTF-8".into()))?;
@@ -299,7 +329,7 @@ impl Stratum {
                 Err(PollErr::Io(e)) => return Err(json::sanitize_terminal(&e, 160)),
             };
             let m = match json::parse(line.trim()) { Some(m) => m, None => continue };
-            if m.get("id").and_then(|x| x.num()) == Some(1.0) {
+            if m.get("id").and_then(parse_rpc_id) == Some(1) {
                 if let Some(e) = m.get("error") {
                     if !e.is_null() {
                         let msg = json::sanitize_terminal(e.get("message").and_then(|x| x.str()).unwrap_or("?"), 160);
@@ -307,7 +337,11 @@ impl Stratum {
                     }
                 }
                 let res = m.get("result").ok_or("login reply has no result")?;
-                st.session = res.get("id").and_then(|x| x.str()).unwrap_or("").to_string();
+                let sess = res.get("id").and_then(|x| x.str()).ok_or("login reply missing session id")?;
+                if sess.is_empty() {
+                    return Err("login reply has empty session id".into());
+                }
+                st.session = sess.to_string();
                 if let Some(job_j) = res.get("job") {
                     match parse_job(job_j) {
                         Ok(j) => { tx.send(Event::Job(j)).ok(); }
@@ -350,17 +384,8 @@ impl Stratum {
                         Ok(j) => { tx.send(Event::Job(j)).ok(); }
                         Err(why) => { tx.send(Event::BadJob(json::sanitize_terminal(&why, 160))).ok(); }
                     }
-                } else if let Some(id) = m.get("id").and_then(|x| x.num()) {
-                    let err = m
-                        .get("error")
-                        .filter(|e| !e.is_null())
-                        .map(|e| json::sanitize_terminal(e.get("message").and_then(|x| x.str()).unwrap_or("error"), 160));
-                    let status_ok = m
-                        .get("result")
-                        .and_then(|r| r.get("status"))
-                        .and_then(|s| s.str())
-                        .map_or(true, |s| s == "OK" || s == "KEEPALIVED");
-                    tx.send(Event::Reply(id as u64, err.is_none() && status_ok, err.unwrap_or_default())).ok();
+                } else if let Some((id, ok, msg)) = parse_reply(&m) {
+                    tx.send(Event::Reply(id, ok, msg)).ok();
                 }
             }
         });
@@ -391,6 +416,12 @@ impl Stratum {
 
     pub fn close(&self) {
         let _ = self.w.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Drop for Stratum {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -578,6 +609,71 @@ mod tests {
         }
         st.close();
         let _ = srv.join();
+    }
+
+    #[test]
+    fn malformed_result_null_and_non_ok_status_and_id_bounds() {
+        let null_res = json::parse(r#"{"id":2,"jsonrpc":"2.0","error":null,"result":null}"#).unwrap();
+        let (id, ok, msg) = parse_reply(&null_res).expect("reply parsed");
+        assert_eq!(id, 2);
+        assert!(!ok, "result: null must never count as accepted share");
+        assert!(!msg.is_empty(), "malformed result: null must surface error");
+
+        let missing_res = json::parse(r#"{"id":3,"jsonrpc":"2.0","error":null}"#).unwrap();
+        let (_, ok_m, msg_m) = parse_reply(&missing_res).expect("reply parsed");
+        assert!(!ok_m);
+        assert!(!msg_m.is_empty());
+
+        let str_res = json::parse(r#"{"id":4,"jsonrpc":"2.0","error":null,"result":"OK"}"#).unwrap();
+        let (_, ok_s, msg_s) = parse_reply(&str_res).expect("reply parsed");
+        assert!(!ok_s);
+        assert!(!msg_s.is_empty());
+
+        let bad_status = json::parse("{\"id\":5,\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{\"status\":\"STALE\\u001b[31m\"}}").unwrap();
+        let (_, ok_b, msg_b) = parse_reply(&bad_status).expect("reply parsed");
+        assert!(!ok_b);
+        assert!(!msg_b.chars().any(|c| c.is_control()), "unsanitized status: {:?}", msg_b);
+        assert!(msg_b.starts_with("STALE?"), "expected sanitized status, got {:?}", msg_b);
+
+        let non_str_status = json::parse(r#"{"id":6,"jsonrpc":"2.0","error":null,"result":{"status":123}}"#).unwrap();
+        let (_, ok_n, msg_n) = parse_reply(&non_str_status).expect("reply parsed");
+        assert!(!ok_n);
+        assert!(!msg_n.is_empty());
+
+        assert_eq!(parse_rpc_id(&J::Num(0.0)), Some(0));
+        assert_eq!(parse_rpc_id(&J::Num(9_007_199_254_740_992.0)), Some(9_007_199_254_740_992));
+        for bad in [
+            J::Num(-1.0),
+            J::Num(1.5),
+            J::Num(9_007_199_254_740_994.0),
+            J::Num(1e20),
+            J::Num(f64::NAN),
+            J::Num(f64::INFINITY),
+            J::Null,
+            J::Str("1".into()),
+        ] {
+            assert_eq!(parse_rpc_id(&bad), None, "id {:?} must be rejected", bad);
+        }
+    }
+
+    #[test]
+    fn login_rejects_empty_session_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(sock.try_clone().unwrap());
+            let mut l = String::new();
+            let _ = br.read_line(&mut l);
+            let _ = sock.write_all(b"{\"id\":1,\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{\"id\":\"\",\"status\":\"OK\"}}\n");
+        });
+        let (tx, _rx) = channel();
+        let err = match Stratum::connect_with_timeouts("127.0.0.1", port, "w", "p", tx, Timeouts::default()) {
+            Ok(_) => panic!("empty login session id must fail"),
+            Err(e) => e,
+        };
+        let _ = srv.join();
+        assert!(err.contains("empty session id"), "unexpected error: {}", err);
     }
 }
 

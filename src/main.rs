@@ -171,7 +171,42 @@ pub(crate) struct Args {
     kv: std::collections::HashMap<String, String>,
 }
 impl Args {
-    fn parse(argv: &[String]) -> Args {
+    fn parse(argv: &[String]) -> Result<Args, String> {
+        const BOOL_FLAGS: &[&str] = &[
+            "tls",
+            "full",
+            "light",
+            "solo",
+            "no-large-pages",
+            "no-governor",
+            "rwx",
+            "interp-only",
+            "per-core",
+            "no-pin",
+            "no-swap-movs",
+            "no-mxcsr-skip",
+            "large-scratch",
+        ];
+        const VALUE_FLAGS: &[&str] = &[
+            "http-port",
+            "threads",
+            "minutes",
+            "seconds",
+            "core-seconds",
+            "reserve-cores",
+            "ways",
+            "cpus",
+            "priority",
+            "prefetch",
+            "wallet",
+            "pool",
+            "diff",
+            "worker",
+            "cases",
+            "dump-cases",
+            "iters",
+            "out",
+        ];
         let mut kv = std::collections::HashMap::new();
         let mut cmd = String::new();
         let mut i = 0;
@@ -180,22 +215,47 @@ impl Args {
             if a == "-h" || a == "--help" {
                 kv.insert("help".to_string(), "1".into());
             } else if let Some(k) = a.strip_prefix("--") {
-                if ["tls", "full", "light", "solo", "no-large-pages", "no-governor", "rwx", "interp-only", "per-core", "no-pin", "no-swap-movs", "no-mxcsr-skip", "large-scratch"].contains(&k) {
+                if BOOL_FLAGS.contains(&k) {
                     kv.insert(k.to_string(), "1".into());
-                } else {
+                } else if VALUE_FLAGS.contains(&k) {
                     i += 1;
-                    kv.insert(k.to_string(), argv.get(i).cloned().unwrap_or_default());
+                    let val = argv.get(i).ok_or_else(|| format!("missing value for --{}", k))?;
+                    kv.insert(k.to_string(), val.clone());
+                } else {
+                    return Err(format!("unknown flag: --{}", json::sanitize_terminal(k, 64)));
                 }
             } else if cmd.is_empty() {
                 cmd = a.clone();
             }
             i += 1;
         }
-        Args { cmd, kv }
+        Ok(Args { cmd, kv })
     }
     fn has(&self, k: &str) -> bool { self.kv.contains_key(k) }
     fn num(&self, k: &str) -> Option<usize> { self.kv.get(k).and_then(|v| v.parse().ok()) }
     fn get(&self, k: &str) -> Option<&String> { self.kv.get(k) }
+}
+
+pub(crate) fn parse_pool_addr(pool: &str) -> Option<(String, u16)> {
+    let (raw_host, port_str) = if let Some(rest) = pool.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        let p = after.strip_prefix(':')?;
+        if h.is_empty() {
+            return None;
+        }
+        (h, p)
+    } else {
+        let (h, p) = pool.rsplit_once(':')?;
+        if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
+            return None;
+        }
+        (h, p)
+    };
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((raw_host.to_string(), port))
 }
 
 fn tune_file_threads() -> Option<usize> {
@@ -327,6 +387,10 @@ fn measure(cfg: &miner::Config, cache: &Arc<Cache>, ds: &Arc<Dataset>, key: &[u8
 /// Micro-benchmarks that pick JIT variants and thread counts. `tune jit` or `tune threads`.
 fn cmd_tune(a: &Args, what: &str) -> i32 {
     if !aes::has_aesni() { eprintln!("AES-NI/SSE4.1 required"); return 2; }
+    if what != "jit" && what != "threads" {
+        eprintln!("unknown tune target {:?} (expected 'jit' or 'threads')", json::sanitize_terminal(what, 64));
+        return 2;
+    }
     if let Err(e) = validate_cli_args(a) { eprintln!("{}", e); return 2; }
     let mut cfg = miner_cfg(a);
     let mt_cfg = cfg.clone();
@@ -423,14 +487,22 @@ fn cmd_tune(a: &Args, what: &str) -> i32 {
                 let mut cc = cfg.clone();
                 cc.threads = c;
                 cc.ways = ways;
-                cc.cpus = order.iter().cloned().cycle().take(c).collect();
+                cc.cpus = if a.has("no-pin") {
+                    vec![]
+                } else {
+                    order.iter().cloned().cycle().take(c).collect()
+                };
                 let hr = measure(&cc, &cache, &ds, key, 1.5, secs);
                 println!("{} threads x {} way: {:.1} H/s", c, ways, hr);
                 if hr > best.2 * 1.02 { best = (c, ways, hr); }
             }
         }
-        println!("best: {} threads x {} way ({:.1} H/s) -> written to hartii-rx.tune", best.0, best.1, best.2);
-        let _ = std::fs::write("hartii-rx.tune", format!("threads={}\nways={}\n", best.0, best.1));
+        if best.2 > 0.0 {
+            println!("best: {} threads x {} way ({:.1} H/s) -> written to hartii-rx.tune", best.0, best.1, best.2);
+            let _ = std::fs::write("hartii-rx.tune", format!("threads={}\nways={}\n", best.0, best.1));
+        } else {
+            println!("warning: no positive hashrate measured; hartii-rx.tune was not written");
+        }
     }
     0
 }
@@ -550,9 +622,12 @@ fn cmd_mine(a: &Args) -> i32 {
         eprintln!("this zero-dependency build speaks plain TCP only. Use a non-TLS pool port or a local TLS tunnel (e.g. stunnel).");
         return 2;
     }
-    let (host, port) = match pool.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(0)), None => (pool.clone(), 0) };
-    if port == 0 { eprintln!("--pool must be host:port"); return 2; }
+    let (host, port) = match parse_pool_addr(&pool) {
+        Some(hp) => hp,
+        None => { eprintln!("--pool must be host:port (or [ipv6]:port)"); return 2; }
+    };
     let clean_host = json::sanitize_terminal(&host, 128);
+    let pool_disp = if clean_host.contains(':') { format!("[{}]:{}", clean_host, port) } else { format!("{}:{}", clean_host, port) };
     let login = match a.get("diff") { Some(d) => format!("{}+{}", wallet, d), None => wallet.clone() };
     let pass = a.get("worker").cloned().unwrap_or_else(|| "hartii".into());
     let minutes = a.get("minutes").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -561,12 +636,12 @@ fn cmd_mine(a: &Args) -> i32 {
     let started = Instant::now();
     let log = move |s: &str| println!("[{:>6.0}s] {}", started.elapsed().as_secs_f64(), s);
     let mode_str = if cfg.light { "light" } else { "full" };
-    log(&format!("hartii-rx {}: {} mode, {} threads, pool {}:{}", VERSION, mode_str, cfg.threads, clean_host, port));
+    log(&format!("hartii-rx {}: {} mode, {} threads, pool {}", VERSION, mode_str, cfg.threads, pool_disp));
 
     let live_status = Arc::new(status::LiveStatus::new(
         VERSION,
         mode_str,
-        format!("{}:{}", clean_host, port),
+        pool_disp,
         cfg.threads,
     ));
     if let Some(hp) = http_port {
@@ -585,7 +660,7 @@ fn cmd_mine(a: &Args) -> i32 {
     let mut backoff = stratum::Backoff::new(2, 60, Duration::from_secs(30));
     let timeouts = stratum::Timeouts::default();
     let mut gov = miner::Governor::new(cfg.threads);
-    let mut last_status = Instant::now();
+    let mut active_seed: Vec<u8> = Vec::new();
     let mut hinted_4k = false;
 
     'outer: loop {
@@ -625,7 +700,9 @@ fn cmd_mine(a: &Args) -> i32 {
         live_status.connected.store(true, Relaxed);
         live_status.reconnects.store(reconnects, Relaxed);
         live_status.reset_rate_window(m.total_hashes());
-        let mut last_hashes = (m.total_hashes(), Instant::now());
+        let login_now = Instant::now();
+        let mut last_hashes = (m.total_hashes(), login_now);
+        let mut last_status = login_now;
         log("logged in");
 
         let mut cur_job = String::new();
@@ -635,19 +712,83 @@ fn cmd_mine(a: &Args) -> i32 {
         let mut disconnect_reason: Option<String> = None;
 
         loop {
+            let mut events = Vec::new();
             match ev_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(stratum::Event::Job(j)) => {
-                    rpc.record_rx(Instant::now());
-                    if j.seed.is_empty() { log("pool error: pool sent no seed_hash"); continue; }
+                Ok(ev) => {
+                    events.push(ev);
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        events.push(ev);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnect_reason = Some("reader exited".into());
+                }
+            }
+
+            let mut latest_job: Option<stratum::PoolJob> = None;
+            for ev in events {
+                match ev {
+                    stratum::Event::Job(j) => {
+                        rpc.record_rx(Instant::now());
+                        if j.seed.is_empty() {
+                            log("pool error: pool sent no seed_hash");
+                            continue;
+                        }
+                        latest_job = Some(j);
+                    }
+                    stratum::Event::BadJob(why) => {
+                        rpc.record_rx(Instant::now());
+                        log(&format!("pool sent unusable job: {}", json::sanitize_terminal(&why, 160)));
+                    }
+                    stratum::Event::Reply(id, ok, err) => {
+                        match rpc.handle_reply(id, Instant::now()) {
+                            Some(true) => {
+                                if ok {
+                                    acc += 1;
+                                    rpc_confirmed = true;
+                                    live_status.accepted.store(acc, Relaxed);
+                                    log(&format!("share ACCEPTED ({} accepted / {} rejected)", acc, rej));
+                                } else {
+                                    rej += 1;
+                                    live_status.rejected.store(rej, Relaxed);
+                                    log(&format!("share REJECTED {}", json::sanitize_terminal(&err, 160)));
+                                }
+                            }
+                            Some(false) => {
+                                if ok {
+                                    rpc_confirmed = true;
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    stratum::Event::Closed(why) => {
+                        disconnect_reason = Some(json::sanitize_terminal(&why, 160));
+                    }
+                }
+            }
+
+            if disconnect_reason.is_none() {
+                if let Some(j) = latest_job {
+                    let seed_changed = j.seed != active_seed;
                     if let Err(e) = m.set_seed(&j.seed) {
                         eprintln!("{}", json::sanitize_terminal(&e, 200));
                         m.stop();
                         st.close();
                         return 1;
                     }
+                    if seed_changed {
+                        active_seed = j.seed.clone();
+                    }
                     let got_large = m.large_pages();
+                    let live_n = m.worker_count().max(1);
                     live_status.large_pages.store(got_large, Relaxed);
-                    live_status.threads.store(m.active().max(1), Relaxed);
+                    live_status.threads.store(live_n, Relaxed);
+                    if gov.max != live_n {
+                        gov.max = live_n;
+                        gov.active = gov.active.min(gov.max);
+                    }
                     if !cfg.light && cfg.large_pages && !got_large && !hinted_4k {
                         hinted_4k = true;
                         log("hint: enable OS 2 MiB huge pages (Windows 'Lock pages in memory' / Linux vm.nr_hugepages=1168) for higher RandomX H/s");
@@ -658,39 +799,12 @@ fn cmd_mine(a: &Args) -> i32 {
                     live_status.height.store(height, Relaxed);
                     live_status.set_difficulty(diff);
                     m.set_job(miner::Job { session_gen, id: j.job_id, blob: j.blob, target: j.target });
-                }
-                Ok(stratum::Event::BadJob(why)) => {
-                    rpc.record_rx(Instant::now());
-                    log(&format!("pool sent unusable job: {}", json::sanitize_terminal(&why, 160)));
-                }
-                Ok(stratum::Event::Reply(id, ok, err)) => {
-                    match rpc.handle_reply(id, Instant::now()) {
-                        Some(true) => {
-                            if ok {
-                                acc += 1;
-                                rpc_confirmed = true;
-                                live_status.accepted.store(acc, Relaxed);
-                                log(&format!("share ACCEPTED ({} accepted / {} rejected)", acc, rej));
-                            } else {
-                                rej += 1;
-                                live_status.rejected.store(rej, Relaxed);
-                                log(&format!("share REJECTED {}", json::sanitize_terminal(&err, 160)));
-                            }
-                        }
-                        Some(false) => {
-                            if ok {
-                                rpc_confirmed = true;
-                            }
-                        }
-                        None => {}
+                    if seed_changed {
+                        let now = Instant::now();
+                        last_hashes = (m.total_hashes(), now);
+                        last_status = now;
+                        live_status.reset_rate_window(last_hashes.0);
                     }
-                }
-                Ok(stratum::Event::Closed(why)) => {
-                    disconnect_reason = Some(json::sanitize_terminal(&why, 160));
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    disconnect_reason = Some("reader exited".into());
                 }
             }
 
@@ -749,11 +863,12 @@ fn cmd_mine(a: &Args) -> i32 {
             if last_status.elapsed() > Duration::from_secs(15) {
                 let h = m.total_hashes();
                 let now = Instant::now();
-                let hr = (h - last_hashes.0) as f64 / (now - last_hashes.1).as_secs_f64().max(1e-6);
+                let dt = (now - last_hashes.1).as_secs_f64();
+                let hr = h.saturating_sub(last_hashes.0) as f64 / dt.max(1e-6);
                 last_hashes = (h, now);
                 last_status = now;
                 live_status.set_hashrate(hr);
-                if !a.has("no-governor") && !cur_job.is_empty() {
+                if !a.has("no-governor") && !cur_job.is_empty() && dt >= 5.0 {
                     let want = gov.update(hr);
                     if want != m.active() {
                         log(&format!("governor: {} active workers (hashrate window {} H/s)", want, fmt_hr(hr)));
@@ -784,7 +899,14 @@ fn main() {
         println!("hartii-rx {}", VERSION);
         std::process::exit(0);
     }
-    let a = Args::parse(&argv);
+    let a = match Args::parse(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{}", e);
+            print_usage();
+            std::process::exit(2);
+        }
+    };
     if a.has("help") || a.cmd.is_empty() || a.cmd == "help" {
         print_usage();
         std::process::exit(0);
@@ -826,10 +948,34 @@ mod tests {
     }
 
     #[test]
+    fn args_parse_rejects_unknown_flags_and_missing_values() {
+        let parse_vec = |xs: &[&str]| -> Result<Args, String> {
+            let v: Vec<String> = xs.iter().map(|s| s.to_string()).collect();
+            Args::parse(&v)
+        };
+        assert!(parse_vec(&["mine", "--bogus"]).is_err(), "unknown flag must fail");
+        assert!(parse_vec(&["mine", "--unknown-flag", "123"]).is_err(), "unknown value flag must fail");
+        assert!(parse_vec(&["mine", "--http-port"]).is_err(), "missing flag value must fail");
+        assert!(parse_vec(&["mine", "--pool", "[::1]:3333", "--threads", "auto", "--no-pin"]).is_ok());
+        assert!(parse_vec(&["diff", "--cases", "200", "--iters", "24"]).is_ok());
+    }
+
+    #[test]
+    fn parse_pool_addr_handles_ipv4_hostname_and_ipv6() {
+        assert_eq!(parse_pool_addr("pool.example.com:3333"), Some(("pool.example.com".into(), 3333)));
+        assert_eq!(parse_pool_addr("127.0.0.1:4444"), Some(("127.0.0.1".into(), 4444)));
+        assert_eq!(parse_pool_addr("[::1]:3333"), Some(("::1".into(), 3333)));
+        assert_eq!(parse_pool_addr("[2001:db8::1]:18080"), Some(("2001:db8::1".into(), 18080)));
+        for bad in ["pool", "pool:0", "pool:99999", ":3333", "[]:3333", "[::1]", "::1:3333", "[::1:3333", "host]:3333"] {
+            assert_eq!(parse_pool_addr(bad), None, "pool {:?} must be rejected", bad);
+        }
+    }
+
+    #[test]
     fn cli_strict_validation_rejects_invalid_ports_threads_minutes() {
         let parse_vec = |xs: &[&str]| -> Args {
             let v: Vec<String> = xs.iter().map(|s| s.to_string()).collect();
-            Args::parse(&v)
+            Args::parse(&v).unwrap()
         };
         assert!(validate_cli_args(&parse_vec(&["mine", "--http-port", "70000"])).is_err(), "port > 65535 must fail");
         assert!(validate_cli_args(&parse_vec(&["mine", "--http-port", "0"])).is_err(), "port 0 must fail");
@@ -844,8 +990,8 @@ mod tests {
         let readme = include_str!("../README.md");
         let changelog = include_str!("../CHANGELOG.md");
 
-        assert_eq!(VERSION, "1.3.0");
-        assert!(cargo_toml.contains("version = \"1.3.0\""));
+        assert_eq!(VERSION, "1.4.0");
+        assert!(cargo_toml.contains("version = \"1.4.0\""));
         assert!(cargo_toml.contains("rust-version = \"1.89\""));
         // Enforce zero external dependencies policy
         let deps_sec = cargo_toml.split("[dependencies]").nth(1).unwrap_or("");
