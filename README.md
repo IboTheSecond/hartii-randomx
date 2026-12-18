@@ -55,7 +55,7 @@ Intel i7-1255U laptop (2 P-cores + 8 E-cores, 12 threads, Windows 11):
 - Legacy WASM (v0.2.0): ~63–115 H/s
 - **Pure Rust x86-64 JIT + 256-bit VAES (`hartii-rx` v1.2.0): ~978–990+ H/s** (~80x faster than JS; ~0.41 s cache fill; ~6.4 s full 2.18 GiB dataset)
 
-Example desktop CPU reference (alleged/approximate gross output at reference XMR ~$0.0235 / kH·day; varies with network difficulty and spot price):
+Example desktop CPU reference (**gross before electricity**, unbenched vs XMRig on desktop CPUs — see [docs/BENCHMARK-VS-XMRIG.md](docs/BENCHMARK-VS-XMRIG.md); at `$0.12/kWh` residential power, net margin is typically negative):
 
 | Example CPU | Est. Hashrate | Daily (approx.) | Weekly (approx.) | Monthly (approx.) |
 |---|---|---|---|---|
