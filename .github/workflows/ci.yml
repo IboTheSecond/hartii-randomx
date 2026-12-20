@@ -26,9 +26,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Rust unit tests
-        run: cargo test --release --offline
+        run: cargo test --release --locked --offline
       - name: Build release binary
-        run: cargo build --release --offline
+        run: cargo build --release --locked --offline
       - name: Verify binary version
         shell: bash
         run: |
